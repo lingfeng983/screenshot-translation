@@ -13,7 +13,7 @@
 import logging
 
 from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QKeySequence
+from PyQt5.QtGui import QColor, QKeySequence, QPainter, QPen
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QHBoxLayout, QLabel, QPushButton, QScrollArea,
     QVBoxLayout)
@@ -30,6 +30,37 @@ _MAX_ZOOM = 4.0
 # 放大时给预览位图设上限：4 万像素的长图再放大 4 倍会吃掉几百 MB 显存
 _MAX_PREVIEW_HEIGHT = 12000
 _ZOOM_STEP = 1.25
+
+
+class _PreviewLabel(QLabel):
+    """长图预览：贴图之外画一圈描边，鼠标移上来时加粗提亮"""
+
+    def __init__(self):
+        super().__init__()
+        self._hover = False
+        self.setMouseTracking(True)
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setBrush(Qt.NoBrush)
+        if self._hover:
+            painter.setPen(QPen(QColor(96, 165, 250, 110), 5))
+            painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+            painter.setPen(QPen(QColor('#60a5fa'), 2))
+        else:
+            painter.setPen(QPen(QColor('#94a3b8'), 1))
+        painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
 
 
 class _PreviewArea(QScrollArea):
@@ -122,7 +153,7 @@ class LongCaptureResultWindow(QDialog):
         bar.addWidget(self.close_button)
         layout.addLayout(bar)
 
-        self.image_label = QLabel()
+        self.image_label = _PreviewLabel()
         self.image_label.setAlignment(Qt.AlignCenter)
         self.scroll_area = _PreviewArea()
         self.scroll_area.setObjectName('scrollPreview')

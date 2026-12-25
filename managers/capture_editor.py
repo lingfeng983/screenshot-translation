@@ -336,6 +336,17 @@ class CaptureEditor:
         else:
             setter(QCursor(Qt.CrossCursor))
 
+    def is_busy(self):
+        """
+        是否正在拖动图元 / 落笔草图 / 擦除
+
+        宿主要用它区分「编辑控制器真的在操作」和「只是悬停反馈」：前者光标
+        归当前工具，后者要让选区边线照样给出缩放光标（按下时边框优先于任何
+        标注工具，光标不提示就等于能拖但看不出能拖）。
+        """
+        return (self._transform is not None or self._draft is not None
+                or self._erase_active)
+
     # ---- 撤销 / 重做 ----
 
     def _snapshot(self):

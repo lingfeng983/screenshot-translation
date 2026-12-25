@@ -42,6 +42,15 @@ import logging
 
 logger = logging.getLogger('screenshot-translation')
 
+# 八向手柄下标 → 它所在的边集合，顺序与 ScreenshotWidget._mark_points
+# 的 'handle' 分支一致（左上/右上/左下/右下/上中/下中/左中/右中）
+_HANDLE_EDGE_MAP = (
+    frozenset(('l', 't')), frozenset(('r', 't')),
+    frozenset(('l', 'b')), frozenset(('r', 'b')),
+    frozenset(('t',)), frozenset(('b',)),
+    frozenset(('l',)), frozenset(('r',)),
+)
+
 
 class _RequestToken:
     """
@@ -963,6 +972,11 @@ class ScreenshotWidget(QWidget):
         # 角标（选区四角标记 / 结果态手柄）的悬停放大动画
         self._hover_mark = None
         self._hover_mark_progress = 0.0
+        # 鼠标悬浮命中的选区边（'l'/'r'/'t'/'b'）与边线高亮进度。
+        # 手柄只是八个点，真正能抓的是整条边：边线要有自己的反馈，
+        # 否则鼠标停在边线中段时只有光标变、看不出这里可以拖。
+        self._hover_edges = frozenset()
+        self._edge_progress = 0.0
         self._hover_timer = None
         # 滚轮连调线宽/字号时攒一下再落盘
         self._pref_timer = None
@@ -1417,12 +1431,22 @@ class ScreenshotWidget(QWidget):
             painter.drawLine(x, y, int(x + dx * arm), y)
             painter.drawLine(x, y, x, int(y + dy * arm))
 
-    def _draw_handles(self, painter, rect):
-        """结果态的可拖拽手柄：鼠标靠近的那个放大发亮（悬停动画）"""
+    def _draw_handles(self, painter, rect, hot_edges=None):
+        """
+        结果态的可拖拽手柄：鼠标靠近的那个放大发亮（悬停动画）
+
+        Args:
+            painter: 当前绘制器
+            rect (QRect): 选区矩形
+            hot_edges (frozenset 或 None): 正在拖动的边；这些边上的手柄直接
+                满进度放大，不必等悬停动画走完
+        """
         size = 7.0
         for index, point in enumerate(self._mark_points(rect, 'handle')):
             grow = (self._hover_mark_progress
                     if index == self._hover_mark else 0.0)
+            if hot_edges and self._handle_edges(index) & hot_edges:
+                grow = 1.0
             side = size + 4.0 * grow
             half = side / 2.0
             painter.setPen(
@@ -1435,6 +1459,11 @@ class ScreenshotWidget(QWidget):
             painter.drawRect(
                 QRectF(point.x() - half, point.y() - half, side, side))
         painter.setBrush(Qt.NoBrush)
+
+    @staticmethod
+    def _handle_edges(index):
+        """八向手柄下标 → 它所在的边集合（与 _mark_points 的顺序对应）"""
+        return _HANDLE_EDGE_MAP[index]
 
     # ---- 角标悬停动画 ----
 
@@ -1466,19 +1495,40 @@ class ScreenshotWidget(QWidget):
                 QPoint(rect.left(), cy), QPoint(rect.right(), cy)]
 
     def _update_mark_hover(self, pos):
-        """鼠标靠近角标 → 启动放大动画；离开 → 复原"""
+        """鼠标靠近角标/边线 → 启动放大与高亮动画；离开 → 复原"""
         rect, kind = self._mark_target()
         index = None
+        edges = frozenset()
         if rect is not None and not rect.isEmpty():
             for i, point in enumerate(self._mark_points(rect, kind)):
                 if abs(point.x() - pos.x()) <= self._MARK_HOVER_HIT \
                         and abs(point.y() - pos.y()) <= self._MARK_HOVER_HIT:
                     index = i
                     break
-        if index == self._hover_mark:
+            if kind == 'handle':
+                # 边线与手柄用同一套命中规则（_hit_zone），保证「看着亮的地方
+                # 一定抓得住」，不会亮了一条边却拖不动
+                zone = self._hit_zone(pos, rect)
+                if zone is not None and zone[0] == 'resize':
+                    edges = zone[1]
+        if index == self._hover_mark and edges == self._hover_edges:
             return
         self._hover_mark = index
+        self._hover_edges = edges
         self._start_mark_anim()
+
+    def _clear_hover(self):
+        """收掉全部悬浮反馈（鼠标移出遮罩、进入拖动时用）"""
+        if self._hover_mark is None and not self._hover_edges:
+            return
+        self._hover_mark = None
+        self._hover_edges = frozenset()
+        self._start_mark_anim()
+
+    def leaveEvent(self, event):
+        """鼠标移出遮罩：边线/手柄的悬浮高亮要收掉，不能留一条亮着的边"""
+        self._clear_hover()
+        super().leaveEvent(event)
 
     def _start_mark_anim(self):
         """每帧推进一点悬停进度，走完即停表（静止时零开销）"""
@@ -1490,15 +1540,22 @@ class ScreenshotWidget(QWidget):
             self._hover_timer.start()
 
     def _tick_mark_anim(self):
-        target = 1.0 if self._hover_mark is not None else 0.0
-        delta = target - self._hover_mark_progress
-        if abs(delta) <= self._MARK_STEP:
-            self._hover_mark_progress = target
-            if self._hover_timer is not None:
-                self._hover_timer.stop()
-        else:
-            self._hover_mark_progress += (
-                self._MARK_STEP if delta > 0 else -self._MARK_STEP)
+        """手柄放大与边线高亮两条进度一起推进，都到位才停表"""
+        settled = True
+        for attr, active in (('_hover_mark_progress', self._hover_mark is not None),
+                             ('_edge_progress', bool(self._hover_edges))):
+            target = 1.0 if active else 0.0
+            current = getattr(self, attr)
+            delta = target - current
+            if abs(delta) <= self._MARK_STEP:
+                setattr(self, attr, target)
+            else:
+                setattr(self, attr,
+                        current + (self._MARK_STEP if delta > 0
+                                   else -self._MARK_STEP))
+                settled = False
+        if settled and self._hover_timer is not None:
+            self._hover_timer.stop()
         self.update()
 
     def _draw_snap_guides(self, painter, rect):
@@ -1777,8 +1834,15 @@ class ScreenshotWidget(QWidget):
             # 拖动调整中：只预览新的选区范围（底图取自同一张冻结图），
             # 松手后才按新范围重裁，避免旧内容被拉变形
             self._draw_frozen_region(painter, rect)
-            self._draw_border(painter, rect)
-            self._draw_handles(painter, rect)
+            if self._drag_mode == 'resize':
+                # 抓着的边满进度高亮：拖动中不再有 hover 命中，
+                # 不锁住的话高亮会在新位置上一闪一闪
+                self._draw_border(painter, rect, edges=self._resize_edges,
+                                  progress=1.0)
+                self._draw_handles(painter, rect, hot_edges=self._resize_edges)
+            else:
+                self._draw_border(painter, rect)
+                self._draw_handles(painter, rect)
             hint = ('· 松开鼠标重新取景'
                     if self.capture_only and self._capture_edit
                     else '· 松开鼠标重新识别')
@@ -1838,11 +1902,53 @@ class ScreenshotWidget(QWidget):
         if info:
             self._draw_card(painter, *info)
 
-    def _draw_border(self, painter, rect):
-        """选区强调色边框"""
+    def _draw_border(self, painter, rect, edges=None, progress=None):
+        """
+        选区强调色边框；鼠标悬浮（或正在拖动）的边加粗并提亮
+
+        Args:
+            painter: 当前绘制器
+            rect (QRect): 选区矩形
+            edges (frozenset 或 None): 要高亮的边集合；None 表示用悬浮命中的边
+            progress (float 或 None): 高亮进度 0~1；None 表示用动画进度
+        """
         painter.setBrush(Qt.NoBrush)
         painter.setPen(QPen(self._ACCENT, 2))
         painter.drawRect(rect)
+        if edges is None:
+            edges = self._hover_edges
+        if progress is None:
+            progress = self._edge_progress
+        if not edges or progress <= 0.0:
+            return
+        # 高亮只画命中的那几条边：让「能抓的是这一条」一眼可见，
+        # 而不是整圈一起变粗（那样看不出抓的是哪边）
+        glow = QColor(96, 165, 250)
+        glow.setAlpha(int(110 * progress))
+        painter.setPen(QPen(glow, 6 + 2 * progress))
+        for start, end in self._edge_lines(rect, edges):
+            painter.drawLine(start, end)
+        hot = QColor(147, 197, 253)
+        hot.setAlpha(int(255 * progress))
+        painter.setPen(QPen(hot, 3 + 1.5 * progress))
+        for start, end in self._edge_lines(rect, edges):
+            painter.drawLine(start, end)
+
+    @staticmethod
+    def _edge_lines(rect, edges):
+        """边集合 → [(起点, 终点), ...]（'l'/'r'/'t'/'b'）"""
+        left, top = rect.left(), rect.top()
+        right, bottom = rect.right(), rect.bottom()
+        lines = []
+        if 'l' in edges:
+            lines.append((QPoint(left, top), QPoint(left, bottom)))
+        if 'r' in edges:
+            lines.append((QPoint(right, top), QPoint(right, bottom)))
+        if 't' in edges:
+            lines.append((QPoint(left, top), QPoint(right, top)))
+        if 'b' in edges:
+            lines.append((QPoint(left, bottom), QPoint(right, bottom)))
+        return lines
 
     def _draw_paragraph_highlight(self, painter, index):
         """悬停/选中段落的蓝色高亮"""
@@ -2786,16 +2892,24 @@ class ScreenshotWidget(QWidget):
         鼠标移动事件：编辑态画笔/草图优先，其次拖拽选区、结果态调整与悬停
         """
         self._cursor_pos = QPoint(event.pos())
-        self._update_mark_hover(event.pos())
         if self._drag_mode:
-            # 选区拖动优先于标注：按住边框缩放时不能被画笔接走
+            # 选区拖动优先于标注：按住边框缩放时不能被画笔接走。
+            # 拖动中的边线高亮由 _draw_result 按 _resize_edges 锁住，
+            # 这里不能再算 hover，否则高亮会跟着新位置一闪一闪
             self._apply_adjust_drag(event.pos())
             self.update()
             return
+        self._update_mark_hover(event.pos())
         if self.capture_only and self._capture_edit \
-                and self._capture_editor is not None \
-                and self._capture_editor.mouse_move(event.pos()):
-            return
+                and self._capture_editor is not None:
+            consumed = self._capture_editor.mouse_move(event.pos())
+            if consumed:
+                # 编辑控制器接管了这次移动。图元正在拖动/落笔/擦除时光标归它；
+                # 仅仅是悬停时，选区边线仍要给出缩放光标——按下时边框优先于
+                # 任何标注工具，光标不提示的话等于「能拖但看不出能拖」
+                if not self._capture_editor.is_busy():
+                    self._update_result_cursor(event.pos(), edges_only=True)
+                return
         if self.capture_only and not self._capture_edit:
             self._update_window_hover(event.pos())
             if not self.is_selecting:
@@ -2873,6 +2987,9 @@ class ScreenshotWidget(QWidget):
             self._result_rect = QRect(start_rect)
             self._set_selection_rect(start_rect)
         self._show_toolbar()
+        # 拖动中的高亮是锁在 _resize_edges 上的，松手后按当前光标重新判定，
+        # 否则鼠标已经挪开了却还留着一条亮边
+        self._update_mark_hover(event.pos())
         self._update_result_cursor(event.pos())
         self.update()
 
@@ -2905,6 +3022,12 @@ class ScreenshotWidget(QWidget):
         self._drag_mode, self._resize_edges = zone
         self._drag_origin = QPoint(pos)
         self._drag_start_rect = QRect(rect)
+        # 进入拖动就把高亮锁在被抓的边上：拖动中不再算 hover，
+        # 不锁的话高亮会跟着光标在新位置上一闪一闪
+        self._hover_edges = (self._resize_edges if zone[0] == 'resize'
+                             else frozenset())
+        self._hover_mark = None
+        self._start_mark_anim()
         if self._capture_editor is not None:
             # 选区要重取景，选中图元的手柄先收起来，免得两套手柄叠在一起
             self._capture_editor._clear_selection(update=False)
@@ -3001,8 +3124,15 @@ class ScreenshotWidget(QWidget):
             return Qt.SizeHorCursor
         return Qt.SizeVerCursor
 
-    def _update_result_cursor(self, pos):
-        """结果态光标反馈：拖动中/可缩放边角/可移动内部/选区外重新框选"""
+    def _update_result_cursor(self, pos, edges_only=False):
+        """
+        结果态光标反馈：拖动中/可缩放边角/可移动内部/选区外重新框选
+
+        Args:
+            pos (QPoint): 光标位置（遮罩局部逻辑坐标）
+            edges_only (bool): 只为边/角设置缩放光标，其余位置不动。编辑态下
+                标注控制器已经接管了移动事件时用它补光标，不能把工具光标冲掉
+        """
         if self._loading:
             return
         if self._drag_mode == 'move':
@@ -3014,6 +3144,12 @@ class ScreenshotWidget(QWidget):
         if self._result is None and self._error is None:
             return
         zone = self._hit_zone(pos)
+        if edges_only:
+            # 只在命中边/角时改光标，其余位置留给当前持有者（标注控制器），
+            # 否则编辑态下会把画笔/取色器自己的光标冲掉
+            if zone is not None and zone[0] == 'resize':
+                self.setCursor(QCursor(self._cursor_for_edges(zone[1])))
+            return
         if zone is None:
             self.setCursor(QCursor(Qt.CrossCursor))
         elif zone[0] == 'resize':

@@ -1317,3 +1317,139 @@ def test_scroll_result_window_previews_full_long_image(qapp, monkeypatch):
         assert window.copy_button.text() == '复制到剪贴板'
     finally:
         window.close()
+
+
+# ---------------------------------------------------------------- 边线悬浮反馈
+# 截图完成后「放大/缩小选区」与「在图里操作」两种场景下，鼠标悬浮到选区边线
+# 都要有反馈：边线高亮 + 缩放光标。改动前这两处都失效。
+
+
+def test_hover_on_selection_edge_highlights_it(qapp):
+    """悬浮到选区边线中段：边线要高亮（不只是八个手柄点有反应）"""
+    from PyQt5.QtCore import QEvent
+    widget = _edit_widget()
+    try:
+        left = widget._result_rect.left()
+        cy = widget._result_rect.center().y()
+        _send_mouse(widget, QEvent.MouseMove, QPoint(left, cy),
+                    buttons=Qt.NoButton)
+        assert 'l' in widget._hover_edges, '停在左边线中段没有命中这条边'
+        # 动画要走到满进度才画得出高亮
+        for _ in range(20):
+            widget._tick_mark_anim()
+        assert widget._edge_progress == 1.0, '边线高亮进度没走完'
+
+        # 移到离选区足够远的地方：高亮要收掉
+        _send_mouse(widget, QEvent.MouseMove, QPoint(150, 100),
+                    buttons=Qt.NoButton)
+        assert not widget._hover_edges, '鼠标移开后边线仍高亮'
+    finally:
+        widget.close()
+
+
+def test_hover_leaves_overlay_clears_highlight(qapp):
+    """鼠标移出遮罩：不能留一条亮着的边"""
+    from PyQt5.QtCore import QEvent
+    widget = _edit_widget()
+    try:
+        left = widget._result_rect.left()
+        cy = widget._result_rect.center().y()
+        _send_mouse(widget, QEvent.MouseMove, QPoint(left, cy),
+                    buttons=Qt.NoButton)
+        assert widget._hover_edges
+        widget.leaveEvent(QEvent(QEvent.Leave))
+        assert not widget._hover_edges, '移出遮罩后边线仍高亮'
+        assert widget._hover_mark is None
+    finally:
+        widget.close()
+
+
+def test_resize_drag_locks_highlight_on_dragged_edge(qapp):
+    """拖动缩放中：高亮锁在被抓的那条边上，不跟着光标乱跳"""
+    from PyQt5.QtCore import QEvent
+    widget = _edit_widget()
+    try:
+        right = widget._result_rect.right()
+        cy = widget._result_rect.center().y()
+        _send_mouse(widget, QEvent.MouseButtonPress, QPoint(right, cy))
+        assert widget._drag_mode == 'resize'
+        assert 'r' in widget._resize_edges
+        assert widget._hover_edges == widget._resize_edges, \
+            '进入拖动时高亮没锁在被抓的边上'
+
+        # 拖动中把鼠标挪到选区内部：hover 命中不该再改写高亮边
+        _send_mouse(widget, QEvent.MouseMove, QPoint(right - 30, cy))
+        assert widget._hover_edges == widget._resize_edges, \
+            '拖动中高亮没有锁在被拖的边上'
+
+        _send_mouse(widget, QEvent.MouseButtonRelease, QPoint(right, cy),
+                    Qt.NoButton)
+    finally:
+        widget.close()
+
+
+def test_annotating_hover_on_edge_still_shows_resize_cursor(qapp):
+    """在图里操作时悬浮到边线：仍要给缩放光标（能拖就得看得出来）"""
+    from PyQt5.QtCore import QEvent
+    widget = _edit_widget()
+    try:
+        editor = widget._capture_editor
+        # 先落一笔标注：此时有选中图元，画笔工具下移动事件会被编辑控制器消费
+        widget._capture_set_tool('rect')
+        editor.mouse_press(QPointF(20, 20), Qt.LeftButton)
+        editor.mouse_move(QPointF(50, 50))
+        editor.mouse_release(QPointF(50, 50), Qt.LeftButton)
+        assert len(editor.shapes) == 1
+        assert editor.is_busy() is False, '落笔结束后不该还算在操作中'
+
+        top = widget._result_rect.top()
+        cx = widget._result_rect.center().x()
+        _send_mouse(widget, QEvent.MouseMove, QPoint(cx, top),
+                    buttons=Qt.NoButton)
+        assert widget.cursor().shape() == Qt.SizeVerCursor, \
+            '在图里操作时悬浮到上边线没有给出缩放光标'
+
+        # 真正在落笔时光标归工具，不能被边线抢走
+        editor.mouse_press(QPointF(60, 60), Qt.LeftButton)
+        assert editor.is_busy() is True, '落笔中应该算在操作中'
+        editor.mouse_release(QPointF(60, 60), Qt.LeftButton)
+    finally:
+        widget.close()
+
+
+def test_pin_window_hover_on_border_highlights_it(qapp):
+    """钉住窗口：鼠标贴到边线上描边要加粗高亮，移开就收掉"""
+    from managers.pin_window import PinWindow
+
+    pixmap = QPixmap(120, 90)
+    pixmap.fill(Qt.red)
+    pin = PinWindow(pixmap)
+    try:
+        assert pin.hasMouseTracking(), '没开鼠标跟踪，边线悬浮永远触发不了'
+        pin._update_edge_hover(QPoint(1, 45))
+        assert pin._edge_hover is True, '贴着左边线没有进入高亮'
+        pin._update_edge_hover(QPoint(60, 45))
+        assert pin._edge_hover is False, '移到窗口中部仍高亮'
+    finally:
+        pin.close()
+
+
+def test_scroll_result_preview_hover_border(qapp, monkeypatch):
+    """长截图结果窗：预览图有描边，鼠标移上来切到高亮态"""
+    from managers import scroll_result
+
+    pixmap = QPixmap(60, 400)
+    pixmap.fill()
+    monkeypatch.setattr(scroll_result.clipboard, 'set_pixmap_later',
+                        lambda *args, **kwargs: None)
+    window = scroll_result.LongCaptureResultWindow(pixmap)
+    try:
+        label = window.image_label
+        assert isinstance(label, scroll_result._PreviewLabel)
+        assert label._hover is False
+        label.enterEvent(None)
+        assert label._hover is True, '鼠标移上预览图没有进入高亮态'
+        label.leaveEvent(None)
+        assert label._hover is False, '鼠标移开后仍是高亮态'
+    finally:
+        window.close()

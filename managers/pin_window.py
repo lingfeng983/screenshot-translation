@@ -8,7 +8,7 @@
 """
 
 from PyQt5.QtCore import QSize, Qt
-from PyQt5.QtGui import QKeySequence, QPainter
+from PyQt5.QtGui import QCursor, QKeySequence, QPainter
 from PyQt5.QtWidgets import QMenu, QWidget
 
 from . import clipboard
@@ -22,6 +22,9 @@ _pins: set = set()
 
 MIN_SCALE = 0.4
 MAX_SCALE = 4.0
+
+# 鼠标离窗口边缘多近算「贴着边线」（逻辑像素）
+_EDGE_HIT = 6
 
 
 class PinWindow(QWidget):
@@ -49,8 +52,14 @@ class PinWindow(QWidget):
         self._config_manager = config_manager
         self._scale = 1.0
         self._drag_offset = None
+        # 鼠标是否贴着窗口边线：贴着时描边加粗提亮，提示这条边可以抓
+        self._edge_hover = False
 
         _pins.add(self)
+
+        # 不开鼠标跟踪的话，鼠标在窗口内移动不产生 mouseMoveEvent，
+        # 边线悬浮就永远触发不了
+        self.setMouseTracking(True)
 
         # QPixmap.width() 给的是物理像素，窗口的 resize/move 用的是逻辑坐标：
         # 不除 devicePixelRatio 的话高分屏上钉出来的图会比原选区大 (倍率-1) 倍
@@ -83,13 +92,29 @@ class PinWindow(QWidget):
                   geometry.center().y() - self.height() // 2)
 
     def paintEvent(self, event):
-        """绘制结果图与一圈强调色描边"""
+        """绘制结果图与一圈强调色描边（鼠标贴着边线时加粗提亮）"""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         painter.drawPixmap(self.rect(), self._source)
         from PyQt5.QtGui import QPen, QColor
-        painter.setPen(QPen(QColor('#3b82f6'), 2))
+        if self._edge_hover:
+            glow = QColor(96, 165, 250, 110)
+            painter.setPen(QPen(glow, 6))
+            painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+            painter.setPen(QPen(QColor('#93c5fd'), 3))
+        else:
+            painter.setPen(QPen(QColor('#3b82f6'), 2))
         painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+
+    def _update_edge_hover(self, pos):
+        """鼠标是否落在窗口边缘那一圈；状态变化才重绘"""
+        rect = self.rect()
+        near = (pos.x() <= _EDGE_HIT or pos.x() >= rect.width() - 1 - _EDGE_HIT
+                or pos.y() <= _EDGE_HIT
+                or pos.y() >= rect.height() - 1 - _EDGE_HIT)
+        if near != self._edge_hover:
+            self._edge_hover = near
+            self.update()
 
     def mousePressEvent(self, event):
         """按下即开始拖动"""
@@ -98,10 +123,19 @@ class PinWindow(QWidget):
             event.accept()
 
     def mouseMoveEvent(self, event):
-        """拖动窗口"""
+        """拖动窗口；未按下时更新边线悬浮反馈"""
         if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
             self.move(event.globalPos() - self._drag_offset)
             event.accept()
+            return
+        self._update_edge_hover(event.pos())
+
+    def leaveEvent(self, event):
+        """鼠标移出窗口：边线高亮要收掉"""
+        if self._edge_hover:
+            self._edge_hover = False
+            self.update()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event):
         """结束拖动"""
@@ -122,6 +156,9 @@ class PinWindow(QWidget):
         self.resize(int(self._base_size.width() * target),
                     int(self._base_size.height() * target))
         self.move(center - self.rect().center())
+        # 窗口尺寸变了，鼠标相对边缘的位置也跟着变：按当前光标重新判定一次，
+        # 否则缩放后边线会停在放大前的状态
+        self._update_edge_hover(self.mapFromGlobal(QCursor.pos()))
 
     def keyPressEvent(self, event):
         """ESC 关闭，Ctrl+C 复制，Ctrl+S 保存"""
