@@ -2,7 +2,7 @@
 
 所有显著改动记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [Unreleased]
+## [v1.15.0] — 2026-12-25
 
 ### 新增
 - **选区边线悬浮反馈**：截图完成后鼠标移到选区边线上时，命中的那几条边加粗并
