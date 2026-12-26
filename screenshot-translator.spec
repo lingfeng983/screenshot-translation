@@ -62,6 +62,12 @@ hiddenimports = [
     'managers.capture_toolbar',
     'managers.capture_ocr',
     'managers.capture_scroll',
+    # 拆分出来的模块：capture_session 由 screenshot 模块级导入，静态扫描能收到；
+    # 一并列出是为了让"只按清单核对产物"的发版检查也能直接看到它们
+    'managers.capture_session',
+    'managers.scroll_banner',
+    'managers.failure_toolbar',
+    'managers.telemetry',
 ] + collect_submodules('managers.providers') + collect_submodules('managers.ocr_providers')
 
 

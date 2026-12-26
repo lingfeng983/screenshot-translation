@@ -213,7 +213,10 @@ class CaptureToolbar(QWidget):
         self.ocr_button = self._icon_button('ocr', '提取图中文字（本地 OCR）')
         self.ocr_button.clicked.connect(self.ocr_clicked.emit)
         layout.addWidget(self.ocr_button)
-        self.scroll_button = self._icon_button('scroll', '长截图（自己滚动页面）')
+        # 长截图仍是实验特性：需要用户自己滚动页面，动态内容（视频/动画/吸顶栏）
+        # 可能拼接错位。按钮上直接写明，免得用户按"稳定功能"的预期去用它。
+        self.scroll_button = self._icon_button(
+            'scroll', '长截图（实验特性 · 需自己滚动页面）')
         self.scroll_button.clicked.connect(self.scroll_clicked.emit)
         layout.addWidget(self.scroll_button)
         layout.addSpacing(5)
