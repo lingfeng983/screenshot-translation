@@ -146,6 +146,31 @@ def warm_up_fonts():
     return True
 
 
+def card_width_for_footer(painter, footer, width):
+    """
+    按脚注实际宽度撑开卡片
+
+    脚注是纯提示文字（快捷键出口），被卡片宽度裁掉一半就等于没写——
+    用户看到的是"Ctrl+C 复制 · T 切换模式 · P 钉住 · Ctr…"这种断尾。
+    卡片宽度仍以选区宽度为准，只在脚注放不下时把它撑到刚好放下。
+
+    Args:
+        painter (QPainter): 提供字体度量的画布
+        footer (str 或 None): 脚注
+        width (int): 按选区算出的卡片宽度
+
+    Returns:
+        int: 调整后的卡片宽度
+    """
+    if not footer:
+        return width
+    font = QFont(painter.font())
+    font.setPixelSize(11)
+    needed = QFontMetrics(font).horizontalAdvance(footer) + 2 * CARD_PADDING + 12
+    # 上限给到两倍最大宽度：脚注再长也不该把卡片撑成一条横幅
+    return max(width, min(needed, CARD_MAX_WIDTH * 2))
+
+
 def card_content_size(painter, body_text, title=None, footer=None,
                       width=CARD_MAX_WIDTH):
     """

@@ -30,6 +30,7 @@ from .capture_annotation import (
 from .capture_editor import CaptureEditor
 from .capture_toolbar import CaptureToolbar
 from .error_handler import error_handler
+from .failure_toolbar import FailureToolbar
 from .ocr import is_ocr_notice
 from .overlay_toolbar import OverlayToolbar
 from .pin_window import PinWindow
@@ -758,10 +759,13 @@ class ScreenshotManager:
                 updated['translated_text'], updated['block_texts'])
             updated['outcome'] = (
                 'translate_failed' if updated['error'] else 'success')
+            if updated['error']:
+                updated['diagnosis'] = self._translation_diagnosis(stats)
         except Exception as e:
             logger.error(f"重新翻译失败: {e}")
             updated['error'] = str(e)
             updated['outcome'] = 'error'
+            updated['diagnosis'] = f"异常类型：{type(e).__name__}"
         finally:
             self._finish_request(token)
             if session is not None:
@@ -777,6 +781,46 @@ class ScreenshotManager:
             return
         qt_dispatcher.dispatch_to_main_thread(self._apply_result, widget, updated)
 
+    @staticmethod
+    def _notify_loading_stage(widget, stage):
+        """把加载阶段切到主线程（遮罩不支持该接口时静默跳过）"""
+        setter = getattr(widget, 'set_loading_stage', None)
+        if setter is None:
+            return
+        try:
+            qt_dispatcher.dispatch_to_main_thread(setter, stage)
+        except Exception as e:
+            logger.debug(f"切换加载阶段失败: {e}")
+
+    def _ocr_diagnosis(self, ocr_info=None):
+        """识别侧的诊断行：引擎 + 是否做过放大重试"""
+        engine = '本地 RapidOCR'
+        manager = self.ocr_manager
+        name = getattr(manager, 'ocr_type', '') if manager is not None else ''
+        if name and name != 'rapidocr':
+            engine = name
+        parts = [f"引擎：{engine}"]
+        if (ocr_info or {}).get('upscale_retried'):
+            parts.append('已自动放大 2 倍重试')
+        return ' · '.join(parts)
+
+    def _translation_diagnosis(self, stats=None):
+        """
+        翻译侧的诊断行：接口 / 降级 / 免费兜底 / 本次是否已降级
+
+        失败卡片上最有用的一句话是"走的哪个接口、有没有降级"——用户能立刻
+        判断是接口挂了还是配置错了，而不是只看到一句"网络不可用"。
+        """
+        manager = self.translation_manager
+        api = (getattr(manager, 'api_type', '') or '未配置') if manager else '未就绪'
+        fallback = (getattr(manager, 'fallback_api_type', '') or '未配置') \
+            if manager else '未就绪'
+        free = '开' if getattr(manager, 'allow_free_fallback', False) else '关'
+        parts = [f"接口 {api}", f"降级 {fallback}", f"免费兜底 {free}"]
+        if (stats or {}).get('used_fallback'):
+            parts.append('本次已走降级')
+        return ' · '.join(parts)
+
     def _apply_result(self, widget, payload):
         """把结果交给遮罩展示；遮罩已关闭或选区已重画时直接丢弃"""
         if self._screenshot_widget is not widget:
@@ -788,9 +832,25 @@ class ScreenshotManager:
         if self._session is not None:
             self._session.mark_outcome(payload.get('outcome'))
         if payload.get('error'):
-            widget.show_failure(payload['error'])
+            self._show_failure_payload(widget, payload)
         else:
             widget.show_result(payload)
+
+    @staticmethod
+    def _show_failure_payload(widget, payload):
+        """把失败现场（原因/诊断/原文/标题）交给遮罩；旧遮罩只认一个参数时退化"""
+        original = payload.get('original_text') or ''
+        # 只有真的识别出了行块，原文才值得复制；提示文本不算原文
+        if not payload.get('blocks'):
+            original = ''
+        try:
+            widget.show_failure(
+                payload['error'], diagnosis=payload.get('diagnosis'),
+                original_text=original,
+                title=payload.get('failure_title') or '处理失败')
+        except TypeError:
+            # 精简遮罩（测试替身）只实现了 show_failure(message)
+            widget.show_failure(payload['error'])
 
     def _process_region(self, widget, image, region, target_lang, force_refresh,
                         request_id=None, token=None):
@@ -816,8 +876,9 @@ class ScreenshotManager:
         }
         session = self._session
         stats = {}
+        ocr_info = {}
         try:
-            original_text, blocks = self._recognize(image, token)
+            original_text, blocks = self._recognize(image, token, info=ocr_info)
             payload['original_text'] = original_text
             payload['blocks'] = blocks
             if session is not None:
@@ -827,9 +888,14 @@ class ScreenshotManager:
             # OCR 降级提示（图里没字/引擎不可用）是给用户看的话，不是原文：
             # 送翻译只会白等一次网络请求，还会把提示文本当译文展示
             if is_ocr_notice(original_text):
-                payload['outcome'] = (
-                    'empty' if '未识别到文字' in original_text
-                    else 'ocr_failed')
+                empty = self._is_empty_ocr(original_text)
+                payload['outcome'] = 'empty' if empty else 'ocr_failed'
+                # 空结果不再是"静默展示原图"：给出原因、可行动建议与兜底动作
+                payload['error'] = (
+                    '没有识别到文字：请框住更大的区域，或换一块文字更清晰的画面'
+                    if empty else original_text)
+                payload['failure_title'] = '未识别到文字' if empty else '识别不可用'
+                payload['diagnosis'] = self._ocr_diagnosis(ocr_info)
                 qt_dispatcher.dispatch_to_main_thread(
                     self._apply_result, widget, payload)
                 return
@@ -840,6 +906,7 @@ class ScreenshotManager:
                 return
             if session is not None:
                 session.begin('translate')
+            self._notify_loading_stage(widget, 'translate')
             payload['translated_text'] = self._translate_all(
                 original_text, target_lang, force_refresh, token, stats=stats)
             payload['block_texts'] = self._translate_blocks(
@@ -850,10 +917,13 @@ class ScreenshotManager:
                 payload['translated_text'], payload['block_texts'])
             payload['outcome'] = (
                 'translate_failed' if payload['error'] else 'success')
+            if payload['error']:
+                payload['diagnosis'] = self._translation_diagnosis(stats)
         except Exception as e:
             error_handler.handle_error(e, "截图处理")
             payload['error'] = str(e)
             payload['outcome'] = 'error'
+            payload['diagnosis'] = f"异常类型：{type(e).__name__}"
         finally:
             self._finish_request(token)
             if session is not None:
@@ -872,13 +942,14 @@ class ScreenshotManager:
             return
         qt_dispatcher.dispatch_to_main_thread(self._apply_result, widget, payload)
 
-    def _recognize(self, image, token=None):
+    def _recognize(self, image, token=None, info=None):
         """
         识别选区：优先拿带坐标的行块
 
         Args:
             image (PIL.Image.Image): 选区图像
             token (_RequestToken 或 None): 本次请求的取消/时限令牌
+            info (dict 或 None): 可选的就地回填字典，记录本次是否做过放大重试
 
         Returns:
             tuple[str, list[TextBlock]]: (整段文本, 行块列表)
@@ -889,8 +960,54 @@ class ScreenshotManager:
         cancel_event = token.cancel_event if token is not None else None
         text, blocks = self.ocr_manager.perform_ocr_with_blocks(
             image, deadline, cancel_event)
+        if self._is_empty_ocr(text):
+            upscaled = self._upscale_for_retry(image)
+            if upscaled is not None:
+                # 小字号/低对比度是空结果最常见的原因：放大一倍再试一次，
+                # 比让用户自己猜"是不是框太小"要省事得多
+                logger.info("首次识别未找到文字，放大 2 倍重试一次")
+                if self._session is not None:
+                    self._session.count('ocr_upscale_retry')
+                if info is not None:
+                    info['upscale_retried'] = True
+                retry_text, retry_blocks = self.ocr_manager.perform_ocr_with_blocks(
+                    upscaled, deadline, cancel_event)
+                if not is_ocr_notice(retry_text):
+                    text, blocks = retry_text, [
+                        self._scale_block(block, 0.5) for block in retry_blocks]
+                    logger.info(f"放大重试成功：{len(text)} 字符，{len(blocks)} 行块")
         logger.info(f"OCR完成：{len(text)} 字符，{len(blocks)} 行块")
         return text, blocks
+
+    @staticmethod
+    def _is_empty_ocr(text):
+        """本次识别是否只是"图里没字"（区别于引擎不可用/识别报错）"""
+        return bool(text) and '未识别到文字' in text
+
+    @staticmethod
+    def _upscale_for_retry(image):
+        """把选区图放大 2 倍供重试；图太大或失败时返回 None（不重试）"""
+        try:
+            width, height = image.size
+            if width <= 0 or height <= 0:
+                return None
+            # 放大后总像素超过 1600 万就没必要了：识别耗时与内存都会明显上升
+            if width * height * 4 > 16_000_000:
+                return None
+            from PIL import Image
+            return image.resize((width * 2, height * 2), Image.LANCZOS)
+        except Exception as e:
+            logger.debug(f"放大重试图准备失败: {e}")
+            return None
+
+    @staticmethod
+    def _scale_block(block, factor):
+        """把放大图上的行块坐标缩回原图坐标系"""
+        from .text_block import TextBlock
+        return TextBlock(
+            block.text, block.left * factor, block.top * factor,
+            max(1, int(round(block.width * factor))),
+            max(1, int(round(block.height * factor))))
 
     def _translate_all(self, text, target_lang, force_refresh=False, token=None,
                        stats=None):
@@ -1160,6 +1277,16 @@ class ScreenshotWidget(QWidget):
         self._mode = result_render.MODE_TRANSLATED
         self._loading = False
         self._error = None
+        # 失败态的呈现：标题与诊断信息单独存，卡片不再把标题重复写成正文
+        self._error_title = '处理失败'
+        self._diagnosis = ''
+        # 失败态兜底动作要用的现场：选区原图与已识别出的原文
+        self._pending_image = None
+        self._pending_region = None
+        self._pending_text = ''
+        self._failure_toolbar = None
+        # 加载阶段：ocr（识别中）/ translate（翻译中），画在转圈下方
+        self._loading_stage = 'ocr'
         # 加载动画：角度由定时器推进，只重绘胶囊那一小块
         self._spinner_angle = 0
         self._spinner_timer = None
@@ -1849,8 +1976,13 @@ class ScreenshotWidget(QWidget):
 
         self._result = payload
         self._error = None
+        self._error_title = '处理失败'
+        self._diagnosis = ''
+        self._pending_text = ''
         self._loading = False
         self._stop_loading_spinner()
+        if self._failure_toolbar is not None:
+            self._failure_toolbar.hide()
         self._result_rect = region
         self._scale = scale
         self._scale_y = scale_y
@@ -1876,19 +2008,110 @@ class ScreenshotWidget(QWidget):
                         f"{len(payload.get('block_texts') or [])} 行译文，"
                         f"模式 {self._mode}")
 
-    def show_failure(self, message):
-        """识别/翻译失败：保留选区并给出可重试的错误卡片"""
+    def show_failure(self, message, diagnosis=None, original_text='',
+                     title='处理失败'):
+        """
+        识别/翻译失败：保留选区，给出可重试的错误卡片与失败态操作条
+
+        与旧实现的关键差别：失败时不再收起所有可操作控件。翻译挂了但识别
+        成功时，用户仍然需要把原文拷走；网络抖动时也需要原图留底，这些动作
+        由失败态操作条提供，按钮可点，不靠猜键盘。
+
+        Args:
+            message (str): 给用户看的失败原因（正文）
+            diagnosis (str 或 None): 一行诊断信息（接口/是否降级/引擎）
+            original_text (str): 已识别出的原文；为空表示没有可复制的原文
+            title (str): 卡片标题；空结果等非错误场景可换成更贴切的标题
+        """
         self._result = None
         self._loading = False
         self._stop_loading_spinner()
-        self._error = message or '识别失败'
+        self._error = message or '处理失败'
+        self._error_title = title or '处理失败'
+        self._diagnosis = (diagnosis or '').strip()
+        if original_text:
+            self._pending_text = original_text
         self._hide_toolbar()
+        self._ensure_failure_toolbar()
+        self._show_toolbar()
         self.update()
-        logger.warning(f"选区处理失败: {self._error}")
+        logger.warning("选区处理失败: " + self._error
+                       + (f"（{self._diagnosis}）" if self._diagnosis else ''))
 
     def has_result(self):
         """当前是否已有可重译的结果"""
         return self._result is not None
+
+    def _ensure_failure_toolbar(self):
+        """创建失败态操作条（复用同一实例），并按现场启用兜底动作"""
+        if self._failure_toolbar is None:
+            toolbar = FailureToolbar(self)
+            toolbar.retry_clicked.connect(self.retry_requested.emit)
+            toolbar.copy_text_clicked.connect(self._failure_copy_text)
+            toolbar.copy_image_clicked.connect(self._failure_copy_image)
+            toolbar.save_image_clicked.connect(self._failure_save_image)
+            toolbar.close_clicked.connect(self._cancel_screenshot)
+            self._failure_toolbar = toolbar
+        self._failure_toolbar.set_capabilities(
+            text=bool((self._pending_text or '').strip()),
+            image=self._pending_image is not None)
+
+    def _failure_pixmap(self):
+        """失败态可导出的选区原图（没有选区图时返回 None）"""
+        image = self._pending_image
+        if image is None:
+            return None
+        pixmap = result_render.pil_to_qpixmap(image)
+        if pixmap is not None and self._scale > 1.0:
+            pixmap.setDevicePixelRatio(self._scale)
+        return pixmap
+
+    def _failure_copy_text(self):
+        """失败态兜底：把已识别出的原文复制到剪贴板（不收起遮罩，方便接着重试）"""
+        text = (self._pending_text or '').strip()
+        if not text:
+            return
+
+        def done(ok):
+            if ok:
+                logger.info("失败态已复制原文到剪贴板")
+                self._telemetry_count('copy_text')
+
+        clipboard.set_text_later(text, on_done=done)
+
+    def _failure_copy_image(self):
+        """失败态兜底：复制选区原图（不收起遮罩）"""
+        pixmap = self._failure_pixmap()
+        if pixmap is None:
+            return
+
+        def done(ok):
+            if ok:
+                logger.info("失败态已复制选区原图到剪贴板")
+                self._telemetry_count('copy_image')
+
+        clipboard.set_pixmap_later(pixmap, on_done=done)
+
+    def _failure_save_image(self):
+        """失败态兜底：保存选区原图"""
+        pixmap = self._failure_pixmap()
+        if pixmap is None:
+            return
+        self._telemetry_count('save_image')
+        self._save_pixmap(pixmap, prefix='截图原图', title='保存原图')
+
+    def set_loading_stage(self, stage):
+        """
+        切换加载阶段文案（识别中 / 翻译中）
+
+        Args:
+            stage (str): 'ocr' 或 'translate'
+        """
+        stage = 'translate' if stage == 'translate' else 'ocr'
+        if stage != self._loading_stage:
+            self._loading_stage = stage
+            if self._loading:
+                self.update()
 
     def current_payload(self):
         """当前结果字典（无结果时 None）"""
@@ -1987,6 +2210,7 @@ class ScreenshotWidget(QWidget):
         if self._loading:
             self._draw_border(painter, rect)
             self._draw_loading_spinner(painter, rect)
+            self._draw_stage_caption(painter, rect)
             return
         if self._error:
             self._draw_border(painter, rect)
@@ -2089,9 +2313,19 @@ class ScreenshotWidget(QWidget):
         painter.drawRect(rect)
 
     def _error_card(self):
-        """失败态卡片内容"""
-        return (self._result_rect, '识别失败',
-                str(self._error), '按 R 重试 · ESC 退出')
+        """
+        失败态卡片内容
+
+        标题与正文各司其职：标题说明"发生了什么类型的事"，正文给原因，
+        诊断行给"为什么"（接口/引擎/是否降级），脚注给键盘出口。
+        旧实现把标题写成"识别失败"、正文又写一遍"识别失败：网络不可用"，
+        同一句话读两遍，还挤掉了诊断信息的位置。
+        """
+        body = str(self._error)
+        if self._diagnosis:
+            body = f"{body}\n{self._diagnosis}"
+        return (self._result_rect, self._error_title, body,
+                'R 重试 · ESC 退出')
 
     def _card_info(self):
         """
@@ -2144,6 +2378,8 @@ class ScreenshotWidget(QWidget):
         """绘制结果卡片（自动定位到选区/工具条下方，越界翻转）"""
         width = min(result_render.CARD_MAX_WIDTH,
                     max(280, anchor.width() if anchor else 280))
+        # 脚注被裁成半句等于没写：按脚注实际宽度把卡片撑开
+        width = result_render.card_width_for_footer(painter, footer, width)
         size, lines = result_render.card_content_size(
             painter, body, title, footer, width)
         rect = result_render.card_geometry(
@@ -2226,6 +2462,32 @@ class ScreenshotWidget(QWidget):
         if self._spinner_timer is not None:
             self._spinner_timer.stop()
         self._spinner_rect = None
+
+    def _draw_stage_caption(self, painter, anchor):
+        """
+        转圈下方的阶段说明（识别中… / 翻译中…）
+
+        只加一行、字很小：等待本来就该安静，但"到底在等识别还是等翻译"
+        决定了用户是继续等还是直接重试——P90 接近 3 秒时这一行很有用。
+        """
+        text = '翻译中…' if self._loading_stage == 'translate' else '识别中…'
+        font = painter.font()
+        font.setPointSize(9)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        width = metrics.boundingRect(text).width() + 20
+        height = metrics.height() + 8
+        center_x = anchor.center().x()
+        center_y = (anchor.center().y() + self._SPINNER_BOX // 2
+                    + height // 2 + 6)
+        x = max(4, min(center_x - width // 2, self.screen_width - width - 4))
+        y = max(4, min(center_y - height // 2, self.screen_height - height - 4))
+        bubble = QRect(x, y, width, height)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(self._BUBBLE_BG)
+        painter.drawRoundedRect(bubble, height // 2, height // 2)
+        painter.setPen(QPen(self._BUBBLE_TEXT))
+        painter.drawText(bubble, Qt.AlignCenter, text)
 
     def _draw_pill(self, painter, anchor, text):
         """选区居中的状态胶囊（加载中/提示）"""
@@ -2652,8 +2914,11 @@ class ScreenshotWidget(QWidget):
         self._show_toolbar()
 
     def _show_toolbar(self):
-        """显示并重新摆放工具条（翻译结果条 / 截图编辑条二选一）"""
-        toolbar = self._capture_toolbar if self.capture_only else self._toolbar
+        """显示并重新摆放工具条（翻译结果条 / 截图编辑条 / 失败操作条三选一）"""
+        if self._error and not self.capture_only:
+            toolbar = self._failure_toolbar
+        else:
+            toolbar = self._capture_toolbar if self.capture_only else self._toolbar
         if toolbar is None:
             return
         toolbar.adjustSize()
@@ -2672,8 +2937,9 @@ class ScreenshotWidget(QWidget):
         toolbar.raise_()
 
     def _hide_toolbar(self):
-        """选择/失败态下收起工具条（保留实例与语言/工具选择）"""
-        for toolbar in (self._toolbar, self._capture_toolbar):
+        """选择/加载态下收起工具条（保留实例与语言/工具选择）"""
+        for toolbar in (self._toolbar, self._capture_toolbar,
+                        self._failure_toolbar):
             if toolbar is not None:
                 toolbar.hide()
 
@@ -3367,9 +3633,16 @@ class ScreenshotWidget(QWidget):
         self._request_id += 1
         self._result = None
         self._error = None
+        self._error_title = '处理失败'
+        self._diagnosis = ''
         self._blocks = []
         self._paragraphs = []
         self._result_rect = QRect(rect)
+        # 失败态兜底动作要用的现场：本次选区原图与（尚未产出的）原文
+        self._pending_image = screenshot
+        self._pending_region = QRect(rect)
+        self._pending_text = ''
+        self._loading_stage = 'ocr'
         self._set_selection_rect(rect)
         self._scale = screenshot.width / max(1, rect.width())
         self._scale_y = screenshot.height / max(1, rect.height())
@@ -3432,6 +3705,10 @@ class ScreenshotWidget(QWidget):
             self._capture_editor._stop_hover_anim()
         self._capture_editor = None
         self._capture_toolbar = None
+        self._failure_toolbar = None
+        self._pending_image = None
+        self._pending_region = None
+        self._pending_text = ''
         self.hide_scroll_banner()
         if self._capture_watchdog is not None:
             self._capture_watchdog.stop()

@@ -11,7 +11,7 @@ vector_icons 程序化绘制，右下角"原/译"徽标区分同一动作的两�
 """
 
 from PyQt5.QtCore import QSize, Qt, pyqtSignal
-from PyQt5.QtWidgets import QPushButton, QWidget, QHBoxLayout
+from PyQt5.QtWidgets import QLabel, QPushButton, QWidget, QHBoxLayout
 
 from . import result_render, vector_icons
 from .toolbar_combo import SmallComboBox, chrome_width, content_width
@@ -37,6 +37,11 @@ QPushButton {
     font-size: 12px;
 }
 QPushButton[iconAction="true"] { padding: 2px 5px; }
+QLabel#groupCaption {
+    color: #9aa0a6;
+    font-size: 11px;
+    padding: 0 3px 0 2px;
+}
 QPushButton:hover { background-color: #2d2f33; }
 QPushButton:pressed { background-color: #3c3f44; }
 QPushButton:checked { background-color: #3b82f6; color: #ffffff; font-weight: 600; }
@@ -98,6 +103,13 @@ class OverlayToolbar(QWidget):
         self._mode_buttons = {}
         self._trimmable = []
         self._icon_buttons = {}
+        # 分组小标题：六个图标按钮外形几乎一样，只靠右下角"原/译"徽标区分，
+        # 用户得逐个悬停才知道哪个是文本、哪个是图片。加两个极小的组标题，
+        # 让"这一组是文本动作、那一组是图片动作"一眼可读。
+        self._text_caption = None
+        self._image_caption = None
+        self._text_group = []
+        self._image_group = []
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(6, 4, 6, 4)
@@ -149,6 +161,9 @@ class OverlayToolbar(QWidget):
 
             layout.addSpacing(6)
 
+            self._text_caption = self._make_caption('文本')
+            layout.addWidget(self._text_caption)
+
             self.text_original_button = self._make_icon_button(
                 'text', '原', '提取原文到剪贴板', self.text_copy_clicked, 'original')
             layout.addWidget(self.text_original_button)
@@ -156,6 +171,12 @@ class OverlayToolbar(QWidget):
             self.text_translated_button = self._make_icon_button(
                 'text', '译', '提取译文到剪贴板', self.text_copy_clicked, 'translated')
             layout.addWidget(self.text_translated_button)
+            self._text_group = [self.text_original_button,
+                                self.text_translated_button]
+
+            layout.addSpacing(4)
+            self._image_caption = self._make_caption('图片')
+            layout.addWidget(self._image_caption)
 
             self.save_original_button = self._make_icon_button(
                 'save', '原', '保存原图', self.image_save_clicked, 'original')
@@ -172,6 +193,10 @@ class OverlayToolbar(QWidget):
             self.copy_translated_image_button = self._make_icon_button(
                 'copy', '译', '复制译图到剪贴板', self.image_copy_clicked, 'translated')
             layout.addWidget(self.copy_translated_image_button)
+            self._image_group = [
+                self.save_original_button, self.save_translated_button,
+                self.copy_original_image_button,
+                self.copy_translated_image_button]
 
             layout.addSpacing(4)
         else:
@@ -231,6 +256,14 @@ class OverlayToolbar(QWidget):
         button.setFocusPolicy(Qt.NoFocus)
         button.setCursor(Qt.PointingHandCursor)
         return button
+
+    def _make_caption(self, text):
+        """分组小标题（纯展示，不参与命中测试，不抢焦点）"""
+        label = QLabel(text, self)
+        label.setObjectName('groupCaption')
+        label.setFocusPolicy(Qt.NoFocus)
+        label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        return label
 
     def _make_icon_button(self, icon_name, badge, tooltip, signal, kind):
         """
@@ -342,7 +375,19 @@ class OverlayToolbar(QWidget):
             if self.sizeHint().width() <= max_width:
                 break
             widget.setVisible(False)
+        self._sync_group_captions()
         return self.sizeHint().width()
+
+    def _sync_group_captions(self):
+        """组标题跟着本组按钮走：按钮被精简掉后留个孤零零的标题更看不懂"""
+        # 用 isHidden() 而不是 isVisible()：工具条还没 show 出来时（宿主未显示）
+        # 子控件的 isVisible() 恒为 False，会把组标题永久判成"该隐藏"
+        if self._text_caption is not None:
+            self._text_caption.setVisible(
+                any(not button.isHidden() for button in self._text_group))
+        if self._image_caption is not None:
+            self._image_caption.setVisible(
+                any(not button.isHidden() for button in self._image_group))
 
     def preferred_width(self):
         """当前内容需要的宽度"""

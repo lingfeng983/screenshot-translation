@@ -228,16 +228,19 @@ class NativeHotkeyBackend:
 
     name = 'native'
 
-    def __init__(self, user32_handle=None, hotkey_id=HOTKEY_ID):
+    def __init__(self, user32_handle=None, hotkey_id=HOTKEY_ID, quiet=False):
         """
         Args:
             user32_handle: user32 句柄，None 时按平台自动获取
                 （测试注入假句柄用，非 Windows 上为 None）
             hotkey_id (int): RegisterHotKey 的热键ID，同一线程内每个后端
                 必须不同，否则后注册的会覆盖先注册的
+            quiet (bool): 探测式注册（"这个组合能不能用"）时为 True，
+                失败只记 debug，不往日志里刷"已被占用"告警
         """
         self._user32_handle = user32_handle
         self._hotkey_id = hotkey_id
+        self._quiet = quiet
         self._callback = None
         self._filter = None
         self._app = None
@@ -337,6 +340,10 @@ class NativeHotkeyBackend:
         看门狗每 15 秒就会重试一次原生注册，被占用时同一条告警会刷满日志，
         真正需要用户看到的只有第一眼那一条。
         """
+        if self._quiet:
+            # 探测组合可用性：被占用是预期结果，不该出现在日志里
+            logger.debug(message)
+            return
         if self.conflict:
             self.conflict_count += 1
             if self.conflict_count == 1:

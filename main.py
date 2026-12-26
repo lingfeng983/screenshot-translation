@@ -25,7 +25,8 @@ from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QLineEdit, QPushButton,
     QComboBox, QCheckBox, QGroupBox, QFormLayout, QMessageBox,
-    QHBoxLayout, QLabel, QScrollArea, QFrame, QWidget, QProgressDialog
+    QHBoxLayout, QLabel, QScrollArea, QFrame, QWidget, QProgressDialog,
+    QTabWidget
 )
 
 # 配置日志（全局唯一入口，其他模块只使用 logging.getLogger）
@@ -457,6 +458,10 @@ class MainApp:
             # 趁启动空闲提前付掉，第一次截图就少等这一截（默认关闭，见隐私设置）
             QTimer.singleShot(800, self._warm_up_translation)
 
+            # OCR 引擎预热：模型加载约 1 秒，全部本地计算，不联网也不读用户数据，
+            # 提前付掉后第一次截图不再卡这一下
+            QTimer.singleShot(1200, self._warm_up_ocr)
+
             # 配置损坏被默认配置覆盖时必须让用户知道备份在哪，否则密钥
             # 在"设置看起来还在、值却全空了"的状态下悄悄丢掉
             if self.config_manager.recovery_notice:
@@ -774,9 +779,15 @@ class MainApp:
                     def _startup_notice():
                         try:
                             if self.tray_manager:
+                                # 快捷键按当前配置展示：默认改过键，写死 Alt+Z 会误导
+                                global_hotkey = (self.config_manager
+                                                 .get_global_hotkey() or '').upper()
+                                text_hotkey = (self.config_manager
+                                               .get_translate_hotkey() or '').upper()
+                                tips = [f"{global_hotkey} 截图翻译",
+                                        f"{text_hotkey} 文本翻译"]
                                 self.tray_manager.show_notification(
-                                    "截图翻译已就绪",
-                                    "Alt+Z 截图翻译 / Ctrl+Alt+T 文本翻译")
+                                    "截图翻译已就绪", " / ".join(tips))
                         except Exception as e:
                             logger.warning(f"启动通知失败: {e}")
 
@@ -788,41 +799,52 @@ class MainApp:
             except Exception as e:
                 logger.error(f"处理启动行为失败: {e}")
 
+    def _hotkey_conflicts(self):
+        """返回当前处于"被占用/兼容模式"的快捷键列表：[(动作名, 组合键)]"""
+        pairs = (
+            (self.hotkey_manager, '截图翻译'),
+            (self.capture_hotkey_manager, '仅截图'),
+            (self.text_hotkey_manager, '文本翻译'),
+            (self.fullscreen_hotkey_manager, '全屏截图'),
+            (self.window_hotkey_manager, '活动窗口截图'),
+            (self.repeat_hotkey_manager, '重复上次区域'),
+        )
+        conflicts = []
+        for manager, label in pairs:
+            try:
+                if manager and manager.native_conflict_hint():
+                    conflicts.append((label, manager.hotkey or ''))
+            except Exception as e:
+                logger.debug(f"读取{label}冲突状态失败: {e}")
+        return conflicts
+
     def _notify_hotkey_conflict(self):
         """
         快捷键处于兼容模式（原生注册被占用）时，托盘就绪后提示一次
 
+        合并成一条通知：六条快捷键各弹一次会把托盘刷成连环通知，用户反而
+        一条都不看。提示里直接给出下一步——打开设置可一键换成可用组合。
+
         提示要延迟发出：pystray 的 Icon.run 未就绪时 notify 会被丢掉，
         而 QTimer 在 exec_ 之前创建不触发（Qt 对象尚未关联事件循环）。
         """
-        self._notify_single_hotkey_conflict(self.hotkey_manager, '截图翻译快捷键', 3.5)
-        self._notify_single_hotkey_conflict(self.capture_hotkey_manager, '纯截图快捷键', 4.0)
-        self._notify_single_hotkey_conflict(self.text_hotkey_manager, '文本翻译快捷键', 4.5)
-        self._notify_single_hotkey_conflict(self.fullscreen_hotkey_manager, '全屏截图快捷键', 5.0)
-        self._notify_single_hotkey_conflict(self.window_hotkey_manager, '活动窗口截图快捷键', 5.5)
-        self._notify_single_hotkey_conflict(self.repeat_hotkey_manager, '重复上次区域快捷键', 6.0)
-
-    def _notify_single_hotkey_conflict(self, manager, label, delay):
-        """一条快捷键的兼容模式提示（没有冲突时什么都不做）"""
-        try:
-            hint = manager.native_conflict_hint() if manager else ''
-        except Exception as e:
-            logger.debug(f"读取{label}冲突提示失败: {e}")
+        conflicts = self._hotkey_conflicts()
+        if not conflicts:
             return
-        if not hint:
-            return
-        logger.warning(hint)
+        detail = '、'.join(f"{label} {hotkey}" for label, hotkey in conflicts)
+        logger.warning(f"快捷键被其它程序占用，已降级为兼容模式: {detail}")
+        message = (f"以下快捷键被其它程序占用，已降级为兼容模式：{detail}。\n"
+                   "打开「设置 → 快捷键」可一键换成可用组合。")
 
         def _show_conflict_notice():
-            """托盘通知：告诉用户当前是兼容模式，换个组合就稳了"""
             try:
                 if self.tray_manager:
-                    self.tray_manager.show_notification(f"{label}已降级为兼容模式", hint)
+                    self.tray_manager.show_notification("快捷键被占用（兼容模式）", message)
             except Exception as e:
-                logger.warning(f"{label}兼容模式通知失败: {e}")
+                logger.warning(f"兼容模式通知失败: {e}")
 
         # 比首次运行提示（2.0s）晚一点：两者同时发出会互相顶掉
-        notice_timer = threading.Timer(delay, _show_conflict_notice)
+        notice_timer = threading.Timer(3.5, _show_conflict_notice)
         notice_timer.daemon = True
         notice_timer.start()
 
@@ -833,6 +855,20 @@ class MainApp:
                 thread_pool_manager.submit(self.translation_manager.warm_up)
         except Exception as e:
             logger.warning(f"翻译链路预热调度失败: {e}")
+
+    def _warm_up_ocr(self):
+        """
+        启动后在后台预热本地 OCR 引擎
+
+        引擎是懒加载的，不预热的话第一次截图要先付约 1 秒的模型加载——而这
+        恰好是用户最在意速度的一次。识别全程本地计算，不联网、不读用户数据，
+        所以不需要像翻译预热那样的隐私开关。
+        """
+        try:
+            if self.ocr_manager:
+                thread_pool_manager.submit(self.ocr_manager.warm_up)
+        except Exception as e:
+            logger.warning(f"OCR 引擎预热调度失败: {e}")
 
     def _apply_privacy_settings(self):
         """把配置里的缓存开关同步到进程级缓存单例"""
@@ -882,6 +918,15 @@ class MainApp:
             window = ConfigWindow(self)
             window.show()
             self.config_window = window
+            # 有快捷键被占用时直接落到「快捷键」页：用户此刻要修的就是这里，
+            # 让他自己在一堆标签页里找等于把问题又推回去
+            if self._hotkey_conflicts():
+                tabs = getattr(window, 'tabs', None)
+                if tabs is not None:
+                    for index in range(tabs.count()):
+                        if tabs.tabText(index) == '快捷键':
+                            tabs.setCurrentIndex(index)
+                            break
             logger.debug("配置窗口已在主线程中打开")
         except Exception as e:
             # 栈要进日志：打包后没有控制台，print_exc 那路等于什么都没留
@@ -986,7 +1031,7 @@ class MainApp:
                     self.hotkey_manager.cleanup()
 
                 if self.capture_hotkey_manager:
-                    logger.debug("清理纯截图快捷键")
+                    logger.debug("清理仅截图快捷键")
                     self.capture_hotkey_manager.cleanup()
 
                 if self.text_hotkey_manager:
@@ -1118,16 +1163,37 @@ class ConfigWindow(QDialog):
         outer_layout = QVBoxLayout()
         outer_layout.setContentsMargins(0, 0, 0, 0)
 
-        # 内容区放进滚动视图：设置项变多后小屏也能看到全部配置
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setFrameShape(QFrame.NoFrame)
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(16, 10, 16, 10)
-        # 分组之间紧凑排布（原 14px 偏松）
-        layout.setSpacing(10)
-        scroll_area.setWidget(content)
+        # 设置项按使用频率分页：常用 / 截图 / 快捷键 / 隐私。
+        # 原来六个分组堆在一张长表单里，找一项要整页滚动；分页后每页都短，
+        # 首次配置的成本明显下降。每页各自带滚动区，小屏也不会被裁掉。
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("settingsTabs")
+        outer_layout.addWidget(self.tabs, 1)
+        page_contents = []
+
+        def _new_page(title):
+            """新建一个标签页，返回该页内容的纵向布局"""
+            page = QWidget()
+            page_layout = QVBoxLayout(page)
+            page_layout.setContentsMargins(0, 0, 0, 0)
+            scroll_area = QScrollArea()
+            scroll_area.setWidgetResizable(True)
+            scroll_area.setFrameShape(QFrame.NoFrame)
+            content = QWidget()
+            inner = QVBoxLayout(content)
+            inner.setContentsMargins(16, 10, 16, 10)
+            # 分组之间紧凑排布（原 14px 偏松）
+            inner.setSpacing(10)
+            scroll_area.setWidget(content)
+            page_layout.addWidget(scroll_area)
+            self.tabs.addTab(page, title)
+            page_contents.append(content)
+            return inner
+
+        common_layout = _new_page("常用")
+        capture_page_layout = _new_page("截图")
+        hotkey_page_layout = _new_page("快捷键")
+        privacy_page_layout = _new_page("隐私")
 
         def _new_form():
             """统一表单规格：标签右对齐、行距紧凑、字段列随窗口伸展"""
@@ -1137,6 +1203,8 @@ class ConfigWindow(QDialog):
             form.setVerticalSpacing(6)
             form.setHorizontalSpacing(10)
             return form
+
+        layout = common_layout  # 后续按分组切换到对应页
 
         # 翻译API配置
         api_group = QGroupBox("翻译API配置")
@@ -1202,7 +1270,7 @@ class ConfigWindow(QDialog):
         self._last_api_type = None
 
         api_group.setLayout(api_layout)
-        layout.addWidget(api_group)
+        common_layout.addWidget(api_group)
 
         # 隐私设置：缓存是明文的，免费兜底/预热会把文本发给第三方，
         # 这些开关一律显式暴露，不能只在代码里偷偷改默认值
@@ -1240,8 +1308,37 @@ class ConfigWindow(QDialog):
         self.clear_cache_button = QPushButton("立即清空翻译缓存")
         self.clear_cache_button.clicked.connect(self._on_clear_cache_clicked)
         privacy_layout.addRow(self.clear_cache_button)
+
+        # 本地使用统计：只写本机 events.jsonl（耗时/计数/结果分类），
+        # 不含任何文本内容、不联网；这里把开关与摘要都摆在明面上
+        self.telemetry_check = QCheckBox("记录本地使用统计（仅本机文件，不联网、不含文本内容）")
+        if self.config_manager:
+            try:
+                self.telemetry_check.setChecked(
+                    self.config_manager.is_telemetry_enabled())
+            except Exception as e:
+                logger.error(f"获取埋点配置失败: {e}")
+        privacy_layout.addRow(self.telemetry_check)
+
+        self.telemetry_summary_label = QLabel("")
+        self.telemetry_summary_label.setObjectName("hintLabel")
+        self.telemetry_summary_label.setWordWrap(True)
+        privacy_layout.addRow(self.telemetry_summary_label)
+
+        self.telemetry_refresh_button = QPushButton("刷新统计")
+        self.telemetry_refresh_button.clicked.connect(self._refresh_telemetry_summary)
+        self.telemetry_clear_button = QPushButton("清空统计")
+        self.telemetry_clear_button.clicked.connect(self._on_clear_telemetry_clicked)
+        telemetry_buttons = QHBoxLayout()
+        telemetry_buttons.setContentsMargins(0, 0, 0, 0)
+        telemetry_buttons.setSpacing(8)
+        telemetry_buttons.addWidget(self.telemetry_refresh_button)
+        telemetry_buttons.addWidget(self.telemetry_clear_button)
+        telemetry_buttons.addStretch()
+        privacy_layout.addRow(telemetry_buttons)
+
         privacy_group.setLayout(privacy_layout)
-        layout.addWidget(privacy_group)
+        privacy_page_layout.addWidget(privacy_group)
 
         # 按初始选择生成动态字段
         self._on_api_type_changed(self.api_type_combo.currentIndex())
@@ -1297,10 +1394,10 @@ class ConfigWindow(QDialog):
             self.dim_slider, self.dim_value_label))
 
         overlay_group.setLayout(overlay_layout)
-        layout.addWidget(overlay_group)
+        capture_page_layout.addWidget(overlay_group)
 
         # 纯截图：输出格式/保存行为/框选辅助/滚动截图参数
-        capture_group = QGroupBox("纯截图（不翻译）")
+        capture_group = QGroupBox("仅截图（不翻译）")
         capture_layout = _new_form()
         from PyQt5.QtWidgets import QSpinBox
 
@@ -1364,13 +1461,18 @@ class ConfigWindow(QDialog):
             capture_layout.addRow(label, spin)
 
         capture_group.setLayout(capture_layout)
-        layout.addWidget(capture_group)
+        capture_page_layout.addWidget(capture_group)
 
         # 快捷键配置：六条各自独立注册，任意两条重复都会让一次按键触发多个动作。
         # 每条下面跟一个状态标签：被别的程序占用时只能退到键盘钩子，而钩子在
         # 提权窗口/锁屏切换后收不到按键，只等到保存时才说就太晚了。
         hotkey_group = QGroupBox("快捷键配置")
         hotkey_layout = _new_form()
+        # 冲突摘要：六条状态行全红会让人一眼"哪里都坏了"，先给一句结论
+        self.hotkey_summary_label = QLabel("")
+        self.hotkey_summary_label.setObjectName("hintLabel")
+        self.hotkey_summary_label.setWordWrap(True)
+        hotkey_layout.addRow(self.hotkey_summary_label)
         hotkey_tip = QLabel(
             "点击输入框后直接按键盘组合即可录入（必须含 Ctrl/Alt/Shift/Win 修饰键，"
             "裸键会被拒绝，避免抢走其它程序的按键）；Esc 取消，Delete 清空，保存后生效。")
@@ -1379,7 +1481,7 @@ class ConfigWindow(QDialog):
         hotkey_layout.addRow(hotkey_tip)
         hotkey_fields = (
             ('hotkey', '截图翻译快捷键:', 'get_global_hotkey', 'hotkey_status'),
-            ('capture_hotkey', '纯截图快捷键:', 'get_capture_hotkey',
+            ('capture_hotkey', '仅截图快捷键:', 'get_capture_hotkey',
              'capture_hotkey_status'),
             ('text_hotkey', '文本翻译快捷键:', 'get_translate_hotkey',
              'text_hotkey_status'),
@@ -1408,8 +1510,16 @@ class ConfigWindow(QDialog):
             edit.hotkey_captured.connect(
                 lambda value, lbl=status: self._on_hotkey_captured(lbl, value))
 
+        # 一键换键：冲突时用户往往不知道该换什么，也懒得逐个试。
+        # 由程序探测候选组合里第一个没被占用的，填进输入框，保存后生效。
+        self.hotkey_autofix_button = QPushButton("一键换成可用组合")
+        self.hotkey_autofix_button.setToolTip(
+            "为被其它程序占用的快捷键自动挑一个没被占用的组合（填入后需点保存）")
+        self.hotkey_autofix_button.clicked.connect(self._on_autofix_hotkeys)
+        hotkey_layout.addRow(self.hotkey_autofix_button)
+
         hotkey_group.setLayout(hotkey_layout)
-        layout.addWidget(hotkey_group)
+        hotkey_page_layout.addWidget(hotkey_group)
 
         # 启动行为配置
         startup_group = QGroupBox("启动行为")
@@ -1431,9 +1541,9 @@ class ConfigWindow(QDialog):
         startup_layout.addRow("启动时检查更新:", self.auto_check_update_check)
 
         startup_group.setLayout(startup_layout)
-        layout.addWidget(startup_group)
+        common_layout.addWidget(startup_group)
 
-        # 操作行固定在滚动区下方：测试与保存在任何滚动位置都可点
+        # 操作行固定在标签页下方：测试与保存在任何滚动位置都可点
         button_layout = QHBoxLayout()
         button_layout.setContentsMargins(16, 2, 16, 12)
         button_layout.setSpacing(8)
@@ -1449,27 +1559,38 @@ class ConfigWindow(QDialog):
         self.save_button.clicked.connect(self._on_save)
         button_layout.addWidget(self.save_button)
 
-        outer_layout.addWidget(scroll_area, 1)
         outer_layout.addLayout(button_layout)
         self.setLayout(outer_layout)
 
         # 下拉框不跟随鼠标滚轮：滚轮只滚页面，改选项必须点击或键盘，
         # 避免滚动浏览设置时误改当前选中项（弹出列表自身的滚动不受影响）
-        for combo in content.findChildren(QComboBox):
-            combo.installEventFilter(self)
+        for page_content in page_contents:
+            for combo in page_content.findChildren(QComboBox):
+                combo.installEventFilter(self)
 
         self._refresh_hotkey_status()
+        self._refresh_telemetry_summary()
         logger.info("配置窗口UI初始化成功")
 
     def eventFilter(self, obj, event):
-        """下拉框不吃滚轮：转交给滚动区滚页面，选项只靠点击/键盘改"""
+        """下拉框不吃滚轮：转交给所在标签页的滚动区，选项只靠点击/键盘改"""
         if event.type() == QEvent.Wheel and isinstance(obj, QComboBox):
-            scroll = self.findChild(QScrollArea)
+            scroll = self._owning_scroll_area(obj)
             if scroll is not None:
                 # 与事件冒泡等效：页面照常滚动，下拉值不变
                 QApplication.sendEvent(scroll.viewport(), event)
             return True
         return super().eventFilter(obj, event)
+
+    @staticmethod
+    def _owning_scroll_area(widget):
+        """沿父链找包裹该控件的滚动区（分页后每页各有一个）"""
+        parent = widget.parent()
+        while parent is not None:
+            if isinstance(parent, QScrollArea):
+                return parent
+            parent = parent.parent()
+        return None
 
     def _refresh_hotkey_status(self):
         """
@@ -1486,10 +1607,111 @@ class ConfigWindow(QDialog):
             ('window_hotkey_status_label', 'window_hotkey_manager'),
             ('repeat_hotkey_status_label', 'repeat_hotkey_manager'),
         )
+        warnings = 0
         for label_attr, manager_attr in pairs:
+            manager = getattr(self.main_app, manager_attr, None)
             self._refresh_single_hotkey_status(
-                getattr(self, label_attr, None),
-                getattr(self.main_app, manager_attr, None))
+                getattr(self, label_attr, None), manager)
+            # 管理器缺失同样是异常：不能对着空状态说"全部可用"
+            if manager is None or self._hotkey_is_conflicting(manager):
+                warnings += 1
+        self._refresh_hotkey_summary(warnings)
+
+    @staticmethod
+    def _hotkey_is_conflicting(manager):
+        """该快捷键当前是否处于"被占用、只能用兼容方式"的状态"""
+        if manager is None:
+            return False
+        backend = getattr(manager, 'native_backend', None)
+        return bool(getattr(backend, 'conflict', False))
+
+    def _refresh_hotkey_summary(self, warnings):
+        """把六条状态收敛成一句结论，并决定是否展示「一键换成可用组合」"""
+        label = getattr(self, 'hotkey_summary_label', None)
+        button = getattr(self, 'hotkey_autofix_button', None)
+        if label is None:
+            return
+        if warnings:
+            label.setText(
+                f"有 {warnings} 条快捷键被其它程序占用，只能用兼容方式注册"
+                "（提权窗口、锁屏切换后可能失灵）。建议点下面的按钮一键换组合。")
+            label.setObjectName("hotkeyWarning")
+        else:
+            label.setText("全部快捷键已由系统注册，随时可用。")
+            label.setObjectName("hintLabel")
+        style = label.style()
+        style.unpolish(label)
+        style.polish(label)
+        if button is not None:
+            button.setEnabled(bool(warnings))
+
+    def _on_autofix_hotkeys(self):
+        """
+        为被占用的快捷键自动挑一个没被占用的组合
+
+        只改输入框、不直接写配置：换键是需要用户确认的动作，保存后才生效。
+        用户已经手动改过的输入框一律跳过，不覆盖他的选择。
+        """
+        pairs = (
+            ('hotkey_edit', 'hotkey_manager'),
+            ('capture_hotkey_edit', 'capture_hotkey_manager'),
+            ('text_hotkey_edit', 'text_hotkey_manager'),
+            ('fullscreen_hotkey_edit', 'fullscreen_hotkey_manager'),
+            ('window_hotkey_edit', 'window_hotkey_manager'),
+            ('repeat_hotkey_edit', 'repeat_hotkey_manager'),
+        )
+        used = set()
+        for edit_attr, _manager_attr in pairs:
+            edit = getattr(self, edit_attr, None)
+            if edit is not None:
+                used.add(edit.text().strip().lower())
+
+        changed = []
+        for edit_attr, manager_attr in pairs:
+            edit = getattr(self, edit_attr, None)
+            manager = getattr(self.main_app, manager_attr, None)
+            if edit is None or manager is None:
+                continue
+            if not self._hotkey_is_conflicting(manager):
+                continue
+            # 用户已经改成别的组合了：别覆盖
+            if edit.text().strip().lower() != (manager.hotkey or '').strip().lower():
+                continue
+            suggest = getattr(manager, 'suggest_free_combo', None)
+            if suggest is None:
+                continue
+            combo = suggest(exclude=used)
+            if not combo:
+                continue
+            edit.setText(combo)
+            used.add(combo)
+            changed.append(combo)
+
+        if changed:
+            self.test_result_label.setText(
+                f"已为 {len(changed)} 条快捷键填入可用组合，点击「保存」后生效")
+        else:
+            self.test_result_label.setText("没有找到可自动替换的组合，请手动录入")
+
+    def _refresh_telemetry_summary(self):
+        """刷新「使用统计」摘要（读取本机事件文件，不联网）"""
+        label = getattr(self, 'telemetry_summary_label', None)
+        if label is None:
+            return
+        try:
+            summary = telemetry.summarize(days=7)
+            label.setText("最近 7 天：\n" + telemetry.format_summary(summary))
+        except Exception as e:
+            logger.warning(f"汇总使用统计失败: {e}")
+            label.setText("使用统计读取失败")
+
+    def _on_clear_telemetry_clicked(self):
+        """清空本机使用统计文件"""
+        if telemetry.clear_events():
+            self._refresh_telemetry_summary()
+            self.test_result_label.setText("使用统计已清空")
+        else:
+            self.test_result_label.setText("使用统计清空失败，请检查目录权限")
 
     def _refresh_single_hotkey_status(self, label, manager):
         """写一条快捷键的状态文案（label/manager 缺失时安全返回）"""
@@ -1533,6 +1755,7 @@ class ConfigWindow(QDialog):
         """每次显示设置窗口都刷新快捷键状态（占用情况会在运行期间变化）"""
         super().showEvent(event)
         self._refresh_hotkey_status()
+        self._refresh_telemetry_summary()
 
     def _target_languages(self):
         """获取目标语言列表（翻译管理器可用时从其读取，否则用默认值）"""
@@ -1842,7 +2065,7 @@ class ConfigWindow(QDialog):
             entries = (
                 ('截图翻译快捷键', hotkey, self.hotkey_edit,
                  self.config_manager.get_global_hotkey),
-                ('纯截图快捷键', capture_hotkey, self.capture_hotkey_edit,
+                ('仅截图快捷键', capture_hotkey, self.capture_hotkey_edit,
                  self.config_manager.get_capture_hotkey),
                 ('文本翻译快捷键', text_hotkey, self.text_hotkey_edit,
                  self.config_manager.get_translate_hotkey),
@@ -1906,7 +2129,8 @@ class ConfigWindow(QDialog):
                         ('cache_enabled_check', 'set_translation_cache_enabled'),
                         ('clear_cache_on_exit_check', 'set_clear_cache_on_exit'),
                         ('free_fallback_check', 'set_free_fallback_allowed'),
-                        ('warm_up_check', 'set_translation_warmup_enabled')):
+                        ('warm_up_check', 'set_translation_warmup_enabled'),
+                        ('telemetry_check', 'set_telemetry_enabled')):
                     widget = getattr(self, attr, None)
                     if widget is not None:
                         getattr(self.config_manager, setter)(widget.isChecked())
@@ -1922,10 +2146,10 @@ class ConfigWindow(QDialog):
                          self.config_manager.set_global_hotkey),
                      self.hotkey_edit,
                      self.config_manager.get_global_hotkey),
-                    ('纯截图快捷键',
+                    ('仅截图快捷键',
                      self._apply_hotkey(
                          getattr(self.main_app, 'capture_hotkey_manager', None),
-                         capture_hotkey, '纯截图快捷键',
+                         capture_hotkey, '仅截图快捷键',
                          self.config_manager.set_capture_hotkey),
                      self.capture_hotkey_edit,
                      self.config_manager.get_capture_hotkey),
@@ -1961,6 +2185,11 @@ class ConfigWindow(QDialog):
 
             # 保存成功：草稿里的值已经写进配置，清掉避免下次切回来又盖回旧输入
             self._api_drafts.clear()
+
+            # 埋点开关即时生效：不必等下次启动才停写事件文件
+            telemetry_check = getattr(self, 'telemetry_check', None)
+            if telemetry_check is not None:
+                telemetry.set_enabled(telemetry_check.isChecked())
 
             # 关闭缓存要当场清掉已落盘的明文，不能等下次重启
             apply_privacy = getattr(self.main_app, '_apply_privacy_settings', None)

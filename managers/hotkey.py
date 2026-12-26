@@ -29,6 +29,19 @@ from . import telemetry
 
 logger = logging.getLogger('screenshot-translation')
 
+# 探测组合可用性用的临时热键 ID 池（避开正式注册的 0x0001~0x0006）
+_probe_id_lock = threading.Lock()
+_probe_id_next = [0xB100]
+
+
+def _next_probe_hotkey_id():
+    """分配一个临时热键 ID（同一线程内不得与存活的后端重复）"""
+    with _probe_id_lock:
+        _probe_id_next[0] += 1
+        if _probe_id_next[0] > 0xBFFF:
+            _probe_id_next[0] = 0xB100
+        return _probe_id_next[0]
+
 
 class HotkeyManager:
     """
@@ -128,8 +141,8 @@ class HotkeyManager:
             return False
 
     _DEFAULT_HOTKEYS = {
-        'translate': 'alt+z',
-        'capture': 'ctrl+alt+z',
+        'translate': 'ctrl+alt+z',
+        'capture': 'ctrl+alt+x',
         'text': 'ctrl+alt+t',
         'fullscreen': 'ctrl+alt+f',
         'window': 'ctrl+alt+w',
@@ -599,6 +612,49 @@ class HotkeyManager:
         if self._backend == 'keyboard':
             return f'快捷键 {self.hotkey} 通过键盘钩子生效', False
         return f'快捷键 {self.hotkey} 当前未注册，点一次“保存”即可注册', True
+
+    # 自动换键时依次探测的候选组合：全部带 Ctrl+Alt（很少被输入法/截图软件
+    # 单独占用），主键避开本程序已用的 t/f/w/r/z/x/q
+    _CANDIDATE_COMBOS = (
+        'ctrl+alt+z', 'ctrl+alt+x', 'ctrl+alt+c', 'ctrl+alt+v',
+        'ctrl+alt+q', 'ctrl+alt+d', 'ctrl+alt+g', 'ctrl+alt+s',
+        'ctrl+alt+a', 'ctrl+alt+e', 'ctrl+alt+b', 'ctrl+alt+h',
+    )
+
+    def suggest_free_combo(self, exclude=()):
+        """
+        试注册候选组合，返回第一个没被占用的组合
+
+        探测用独立的临时后端：注册成功立刻注销，不影响当前生效的快捷键。
+        本程序自己已经注册的组合在系统表里占着，探测同样会失败，正好天然避开，
+        所以调用方不必再手工去重。
+
+        只能在主线程调用（RegisterHotKey/UnregisterHotKey 需在同一线程成对）。
+
+        Args:
+            exclude: 额外排除的组合（通常是输入框里已经填着的其它快捷键）
+
+        Returns:
+            str | None: 可用组合；候选全部被占用时返回 None
+        """
+        excluded = {str(item).strip().lower() for item in exclude}
+        for combo in self._CANDIDATE_COMBOS:
+            if combo in excluded:
+                continue
+            probe = NativeHotkeyBackend(hotkey_id=_next_probe_hotkey_id(),
+                                        quiet=True)
+            try:
+                if probe.register(combo, lambda: None):
+                    return combo
+            except Exception as e:
+                logger.debug(f"探测组合 {combo} 失败: {e}")
+            finally:
+                try:
+                    probe.unregister()
+                except Exception:
+                    pass
+        logger.info("候选组合全部被占用，无法自动换键")
+        return None
 
     def cleanup(self):
         """注销全局快捷键并复位运行状态"""

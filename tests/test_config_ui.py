@@ -238,7 +238,7 @@ def test_capture_hotkey_saved_and_duplicate_rejected(
     assert no_modal_boxes and no_modal_boxes[-1] == "保存成功", \
         f"截图快捷键保存未成功: {no_modal_boxes}"
     assert win.config_manager.get_capture_hotkey() == 'ctrl+alt+s'
-    assert win.config_manager.get_global_hotkey() == 'alt+z', \
+    assert win.config_manager.get_global_hotkey() == 'ctrl+alt+z', \
         "保存截图快捷键时误改了翻译快捷键"
 
     # 同一组合：键盘钩子后端会一次按键触发两个动作，保存前就该拒绝
@@ -264,20 +264,20 @@ def test_text_hotkey_saved_and_duplicate_across_three(
     assert no_modal_boxes and no_modal_boxes[-1] == "保存成功", \
         f"文本翻译快捷键保存未成功: {no_modal_boxes}"
     assert win.config_manager.get_translate_hotkey() == 'ctrl+alt+y'
-    assert win.config_manager.get_global_hotkey() == 'alt+z', \
+    assert win.config_manager.get_global_hotkey() == 'ctrl+alt+z', \
         "保存文本翻译快捷键时误改了截图翻译快捷键"
-    assert win.config_manager.get_capture_hotkey() == 'ctrl+alt+z', \
+    assert win.config_manager.get_capture_hotkey() == 'ctrl+alt+x', \
         "保存文本翻译快捷键时误改了纯截图快捷键"
 
     # 三条热键任意两条重复都会被键盘钩子后端一次按键投给多个回调
-    win.text_hotkey_edit.setText('alt+z')
+    win.text_hotkey_edit.setText('ctrl+alt+z')
     win._on_save()
     assert no_modal_boxes[-1] == "快捷键重复", \
         f"与截图翻译重复未被拦下: {no_modal_boxes}"
     assert win.config_manager.get_translate_hotkey() == 'ctrl+alt+y', \
         "重复检查失败后不该写入热键"
 
-    win.text_hotkey_edit.setText('ctrl+alt+z')
+    win.text_hotkey_edit.setText('ctrl+alt+x')
     win._on_save()
     assert no_modal_boxes[-1] == "快捷键重复", \
         f"与纯截图重复未被拦下: {no_modal_boxes}"
@@ -1324,4 +1324,145 @@ def test_clear_cache_button_removes_plaintext(win):
     win.clear_cache_button.click()
     assert not os.path.exists(path), '明文缓存文件没被删掉'
     assert cache_manager.get_cache_stats()['total_entries'] == 0
+
+
+# ---------------------------------------------------------------- 设置页分页
+
+
+def _page_of(win, widget):
+    """控件落在哪个标签页里（找不到返回 None）"""
+    for index in range(win.tabs.count()):
+        if win.tabs.widget(index).isAncestorOf(widget):
+            return win.tabs.tabText(index)
+    return None
+
+
+def test_settings_are_split_into_four_tabs(win):
+    """设置项按使用频率分页，每页自带滚动区"""
+    from PyQt5.QtWidgets import QScrollArea
+
+    titles = [win.tabs.tabText(i) for i in range(win.tabs.count())]
+    assert titles == ['常用', '截图', '快捷键', '隐私'], f"标签页不符: {titles}"
+    for index in range(win.tabs.count()):
+        page = win.tabs.widget(index)
+        assert page.findChild(QScrollArea) is not None, \
+            f"{titles[index]} 页缺少滚动区"
+
+    assert _page_of(win, win.api_type_combo) == '常用'
+    assert _page_of(win, win.capture_hotkey_edit) == '快捷键'
+    assert _page_of(win, win.telemetry_check) == '隐私'
+
+
+def test_combo_wheel_scrolls_its_own_page(win):
+    """下拉框不吃滚轮：滚轮转交给它所在那一页的滚动区"""
+    from PyQt5.QtCore import QPoint, Qt
+    from PyQt5.QtGui import QWheelEvent
+
+    assert _owning_scroll(win, win.capture_hotkey_edit) is not None, \
+        "快捷键页的下拉框没有归属滚动区"
+
+    event = QWheelEvent(QPoint(0, 0), QPoint(0, 0), QPoint(0, 0), QPoint(0, 120),
+                        Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+    assert win.eventFilter(win.api_type_combo, event) is True, \
+        "滚轮事件应当被吃掉并转交给所在页的滚动区"
+
+
+def _owning_scroll(win, widget):
+    """与 ConfigWindow._owning_scroll_area 同源：沿父链找滚动区"""
+    from PyQt5.QtWidgets import QScrollArea
+
+    parent = widget.parent()
+    while parent is not None:
+        if isinstance(parent, QScrollArea):
+            return parent
+        parent = parent.parent()
+    return None
+
+
+# ---------------------------------------------------------------- 快捷键冲突干预
+
+
+def _conflicting_manager(main_app, action, hotkey):
+    """构造一个"被其它程序占用、已退到键盘钩子"的快捷键管理器"""
+    from managers.hotkey import HotkeyManager
+
+    manager = HotkeyManager(None, main_app.config_manager, action=action)
+    manager.hotkey = hotkey
+    manager._backend = 'keyboard'
+    manager.native_backend.last_error = f"快捷键 {hotkey} 已被其它程序占用"
+    return manager
+
+
+def test_hotkey_conflict_summary_and_autofix(win, main_app, monkeypatch):
+    """冲突时给出汇总结论；一键换键不覆盖用户手动改过的输入框"""
+    # 截图翻译这条：输入框与实际注册的是同一个组合 → 应当被自动替换
+    main_app.hotkey_manager = _conflicting_manager(
+        main_app, 'translate', win.hotkey_edit.text())
+    main_app.capture_hotkey_manager = _conflicting_manager(
+        main_app, 'capture', 'ctrl+alt+z')
+    # 用户已经手动把仅截图改成了别的组合：自动换键必须绕开它
+    win.capture_hotkey_edit.setText('ctrl+alt+s')
+
+    monkeypatch.setattr(main_app.hotkey_manager, 'suggest_free_combo',
+                        lambda exclude=(): 'ctrl+alt+q')
+    win._refresh_hotkey_status()
+
+    assert '被其它程序占用' in win.hotkey_summary_label.text()
+    assert win.hotkey_autofix_button.isEnabled()
+
+    win._on_autofix_hotkeys()
+    assert win.hotkey_edit.text() == 'ctrl+alt+q', "冲突的快捷键没被替换"
+    assert win.capture_hotkey_edit.text() == 'ctrl+alt+s', \
+        "用户手动改过的输入框被覆盖了"
+
+
+def test_hotkey_summary_is_calm_when_all_registered(win, main_app):
+    """全部正常时只给一句结论，不摆一屏红字"""
+    for attr, action, hotkey in (
+            ('hotkey_manager', 'translate', 'ctrl+alt+z'),
+            ('capture_hotkey_manager', 'capture', 'ctrl+alt+x'),
+            ('text_hotkey_manager', 'text', 'ctrl+alt+t'),
+            ('fullscreen_hotkey_manager', 'fullscreen', 'ctrl+alt+f'),
+            ('window_hotkey_manager', 'window', 'ctrl+alt+w'),
+            ('repeat_hotkey_manager', 'repeat', 'ctrl+alt+r')):
+        manager = _conflicting_manager(main_app, action, hotkey)
+        manager._backend = 'native'      # 原生注册成功
+        manager.native_backend.last_error = ''
+        setattr(main_app, attr, manager)
+
+    win._refresh_hotkey_status()
+    assert '随时可用' in win.hotkey_summary_label.text()
+    assert win.hotkey_autofix_button.isEnabled() is False
+
+
+# ---------------------------------------------------------------- 使用统计面板
+
+
+def test_telemetry_panel_shows_local_summary(win):
+    """隐私页展示本地使用统计（只读本机文件，不联网）"""
+    from managers import telemetry
+
+    assert win.telemetry_check.isChecked() is True, "埋点默认开启"
+    win._refresh_telemetry_summary()
+    assert '最近 7 天' in win.telemetry_summary_label.text()
+
+    win._on_clear_telemetry_clicked()
+    assert '最近 7 天' in win.telemetry_summary_label.text()
+    assert telemetry.is_enabled() is True
+
+
+def test_telemetry_switch_is_saved(win, main_app, monkeypatch):
+    """关掉埋点后保存即生效：配置落盘 + 进程内停写"""
+    from managers import autostart, telemetry
+
+    monkeypatch.setattr(autostart, 'apply', lambda enabled: True)
+    original = telemetry.is_enabled()
+    try:
+        win.telemetry_check.setChecked(False)
+        win._on_save()
+        assert win.config_manager.is_telemetry_enabled() is False
+        assert telemetry.is_enabled() is False
+    finally:
+        telemetry.set_enabled(original)
+
 

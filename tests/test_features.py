@@ -1619,7 +1619,7 @@ def test_config_defaults_in_memory():
 
         # 内存里的默认值必须完整可用
         assert manager.get_api_type() == 'edge_free'
-        assert manager.get_global_hotkey() == 'alt+z'
+        assert manager.get_global_hotkey() == 'ctrl+alt+z'
         assert manager.get_translate_hotkey() == 'ctrl+alt+t'
         assert manager.is_minimize_to_tray() is True
         assert manager.is_auto_start() is False
@@ -3448,7 +3448,7 @@ def test_capture_hotkey_config_and_native_id():
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, 'config.ini')
         manager = ConfigManager(path)
-        assert manager.get_capture_hotkey() == 'ctrl+alt+z', "纯截图默认快捷键不符"
+        assert manager.get_capture_hotkey() == 'ctrl+alt+x', "纯截图默认快捷键不符"
         manager.set_capture_hotkey('ctrl+alt+s')
         assert ConfigManager(path).get_capture_hotkey() == 'ctrl+alt+s', \
             "纯截图快捷键没有落盘"
@@ -3510,14 +3510,14 @@ def test_capture_hotkey_manager_routes_to_capture_only():
 
     shot = FakeScreenshot()
     manager = HotkeyManager(shot, None, action='capture')
-    assert manager._default_hotkey() == 'ctrl+alt+z', "纯截图默认快捷键不符"
+    assert manager._default_hotkey() == 'ctrl+alt+x', "纯截图默认快捷键不符"
     manager._last_fire_ts = 0
     manager._fire()
     assert shot.calls == ['capture'], f"纯截图热键触发了错误动作: {shot.calls}"
 
     translate = HotkeyManager(FakeScreenshot(), None)
     translate.last_error = ''
-    assert translate._default_hotkey() == 'alt+z', "翻译默认快捷键被改动"
+    assert translate._default_hotkey() == 'ctrl+alt+z', "翻译默认快捷键被改动"
     print("✅ 纯截图热键动作路由测试通过\n")
 
 
@@ -3617,6 +3617,42 @@ def test_pure_capture_widget_skips_ocr_and_uses_capture_toolbar():
     finally:
         widget.close()
     print("✅ 纯截图遮罩流程测试通过\n")
+
+
+def test_suggest_free_combo_skips_occupied(monkeypatch):
+    """一键换键：跳过被占用与被排除的组合，探测后必须注销干净"""
+    from managers import hotkey as hotkey_module
+
+    class FakeBackend:
+        free = {'ctrl+alt+x'}
+        instances = []
+
+        def __init__(self, hotkey_id=None, quiet=False):
+            self.probed = []
+            self.unregistered = 0
+            FakeBackend.instances.append(self)
+
+        def register(self, combo, callback):
+            self.probed.append(combo)
+            return combo in FakeBackend.free
+
+        def unregister(self):
+            self.unregistered += 1
+            return True
+
+    monkeypatch.setattr(hotkey_module, 'NativeHotkeyBackend', FakeBackend)
+    manager = hotkey_module.HotkeyManager(None, None, action='translate')
+
+    assert manager.suggest_free_combo(exclude={'ctrl+alt+z'}) == 'ctrl+alt+x'
+    # 管理器自己那个后端没探测过，不算在内
+    probes = [inst for inst in FakeBackend.instances if inst.probed]
+    probed = [combo for inst in probes for combo in inst.probed]
+    assert 'ctrl+alt+z' not in probed, "被排除的组合不该去探测"
+    assert probes and all(inst.unregistered >= 1 for inst in probes), \
+        "探测用的临时注册没有注销干净（会永久占住组合）"
+
+    FakeBackend.free = set()
+    assert manager.suggest_free_combo() is None, "全部被占用时应返回 None"
 
 
 def main():

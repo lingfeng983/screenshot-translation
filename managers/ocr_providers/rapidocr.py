@@ -200,6 +200,34 @@ class RapidOCRProvider(OCRProvider):
         """内置 PP-OCR 模型覆盖中英文（源语言自动识别）"""
         return ['chi_sim', 'eng']
 
+    def warm_up(self):
+        """
+        预热引擎：加载三个 ONNX 模型并跑一次极小的空白推理
+
+        引擎是懒加载的，不预热的话**第一次截图**要先付约 1 秒的模型加载，
+        而这恰好是用户最在意速度的一次。预热纯本地计算，不碰网络、也不读
+        任何用户数据，可以放心在启动后空闲时做。
+
+        Returns:
+            bool: 预热是否成功（失败不影响后续使用，只是首帧仍会慢）
+        """
+        try:
+            engine = _load_engine()
+        except Exception as e:
+            logger.debug(f"OCR 引擎预热跳过（引擎不可用）: {e}")
+            return False
+        try:
+            import numpy as np
+            blank = np.zeros((32, 96, 3), dtype=np.uint8)
+            with _infer_lock:
+                engine(blank)
+            logger.info("OCR 引擎预热完成")
+            return True
+        except Exception as e:
+            # 空白图必然识别不出文字，这里只关心"推理跑通了"
+            logger.debug(f"OCR 引擎预热推理失败（不影响使用）: {e}")
+            return False
+
 
 def register(registry):
     """注册到全局OCR provider注册表"""

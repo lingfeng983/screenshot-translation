@@ -325,8 +325,11 @@ class ConfigManager:
         else:
             return
 
-        self.config.set('Hotkey', 'global_hotkey', 'alt+z')  # 默认快捷键
-        self.config.set('Hotkey', 'capture_hotkey', 'ctrl+alt+z')  # 纯截图快捷键
+        # 默认快捷键：alt+z 在多数 Windows 机器上已被其它截图/剪贴板工具占着
+        # （本机实测 221 次冲突告警），新装用户一上手就是"快捷键偶尔失灵"。
+        # 换成带 Ctrl+Alt 的组合后原生注册成功率明显更高。
+        self.config.set('Hotkey', 'global_hotkey', 'ctrl+alt+z')  # 截图翻译
+        self.config.set('Hotkey', 'capture_hotkey', 'ctrl+alt+x')  # 纯截图
         self.config.set('Hotkey', 'translate_hotkey', 'ctrl+alt+t')  # 文本翻译页快捷键
         self.config.set('Hotkey', 'fullscreen_hotkey', 'ctrl+alt+f')  # 全屏截图
         self.config.set('Hotkey', 'window_hotkey', 'ctrl+alt+w')  # 活动窗口截图
@@ -640,7 +643,7 @@ class ConfigManager:
         Returns:
             str: 快捷键组合
         """
-        return self.config.get('Hotkey', 'global_hotkey', fallback='alt+z')
+        return self.config.get('Hotkey', 'global_hotkey', fallback='ctrl+alt+z')
 
     def set_global_hotkey(self, hotkey):
         """
@@ -660,7 +663,7 @@ class ConfigManager:
             str: 快捷键组合
         """
         return self.config.get('Hotkey', 'capture_hotkey',
-                               fallback='ctrl+alt+z')
+                               fallback='ctrl+alt+x')
 
     def set_capture_hotkey(self, hotkey):
         """

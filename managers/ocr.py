@@ -149,6 +149,31 @@ class OCRManager(ProviderChainManager):
         self.close_providers()
         self._load_config()
 
+    def warm_up(self):
+        """
+        预热当前识别引擎（供启动后在后台线程调用）
+
+        引擎是懒加载的：第一次截图要先付约 1 秒的模型加载，而这恰好是用户
+        最在意速度的一次。识别全程本地计算、不联网、不读用户数据，所以不像
+        翻译预热那样需要隐私开关——但仍然放在后台线程里，绝不阻塞启动。
+
+        Returns:
+            bool: 预热是否成功；引擎不支持预热或失败时返回 False（不影响使用）
+        """
+        try:
+            provider_cls = self._resolve_provider(self.ocr_type)
+            if provider_cls is None:
+                return False
+            provider = self._get_provider(provider_cls)
+            warm = getattr(provider, 'warm_up', None)
+            if warm is None:
+                logger.debug(f"OCR 引擎 {provider_cls.name} 不支持预热")
+                return False
+            return bool(warm())
+        except Exception as e:
+            logger.debug(f"OCR 预热失败（不影响使用）: {e}")
+            return False
+
     def set_ocr_type(self, ocr_type):
         """
         设置OCR引擎类型
