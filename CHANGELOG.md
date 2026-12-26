@@ -2,7 +2,7 @@
 
 所有显著改动记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [Unreleased]
+## [v1.16.0] — 2026-12-26
 
 ### 新增
 - **本地会话埋点**：一次「截图翻译 / 仅截图 / 文本翻译」记成一条结构化 JSONL 事件
