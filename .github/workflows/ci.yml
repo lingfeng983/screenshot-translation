@@ -21,7 +21,9 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt -r requirements-dev.txt
+          # 带约束文件装：与发版验证过的版本完全一致，避免上游新版本（如
+          # PyQt5 5.15.12 构造 QApplication 访问冲突）漂进来把 CI 打挂
+          python -m pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
           python -m pip check
 
       - name: Syntax check (first-party sources)

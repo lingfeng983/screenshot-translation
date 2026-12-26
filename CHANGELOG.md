@@ -2,6 +2,16 @@
 
 所有显著改动记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased]
+
+### 修复
+- **CI 在 `QApplication` 构造处访问冲突崩溃**：无约束安装解析到上游新发布的
+  `PyQt5 5.15.12`（cp310-abi3 轮子 + `PyQt5-sip 12.20.2`），在 Python 3.12 / 3.14
+  上 `QApplication([])` 直接 access violation 退出（5.15.10 / 5.15.11 正常）。
+  CI 安装改用 `-c constraints.txt` 与发版验证过的版本保持完全一致，
+  `requirements.txt` 同步排除 `PyQt5 5.15.12`
+  （`.github/workflows/ci.yml`、`requirements.txt`）
+
 ## [v1.16.0] — 2026-12-26
 
 ### 新增
