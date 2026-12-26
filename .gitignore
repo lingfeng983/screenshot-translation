@@ -57,3 +57,7 @@ scratch/
 # 只写本机、不含文本内容，但属于运行产物，不该进仓库
 events.jsonl
 events.jsonl.*
+
+# ===== 问题反馈包（阶段3 产物） =====
+# 源码态下 data_dir 就是项目根，反馈包会直接落在仓库里
+feedback/
