@@ -52,3 +52,8 @@ resources/tessdata/
 .workbuddy/
 # 开发期探针脚本与目视验证截图
 scratch/
+
+# ===== 本机使用统计（阶段0 埋点产物） =====
+# 只写本机、不含文本内容，但属于运行产物，不该进仓库
+events.jsonl
+events.jsonl.*
