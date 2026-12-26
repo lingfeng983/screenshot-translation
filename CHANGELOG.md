@@ -2,6 +2,64 @@
 
 所有显著改动记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased]
+
+### 新增
+- **本地会话埋点**：一次「截图翻译 / 仅截图 / 文本翻译」记成一条结构化 JSONL 事件
+  （阶段耗时、动作计数、结果分类、结束原因），只记标量，**不含任何文本内容**，
+  只写本机文件、不联网，可在设置页关闭；事件文件不入版本库
+  （`managers/telemetry.py`、`tests/test_telemetry.py`）
+- **首次运行三步引导**：新装后先讲清「怎么用 / 翻译接口要不要配 / 哪些会联网」，
+  看完或点跳过都幂等写 `onboarding_done`，托盘菜单可重看；引导里按当前配置展示
+  快捷键，不再写死旧默认值（`managers/onboarding.py`）
+- **脱敏问题反馈包**：托盘「问题反馈」把 README、环境信息、脱敏后的配置、日志尾部
+  与埋点摘要打成 zip，密钥 / token / 邮箱 / 用户名路径一律替换成 `***`；
+  不联网、不自动上传、不含识别与翻译出的文字，由用户自行决定是否发送
+  （`managers/feedback.py`）
+- **失败态操作条**：识别或翻译失败时不再只剩键盘动作，给出可点击的「重试」以及
+  仍然可用的兜底动作（复制原文 / 复制原图 / 保存原图）与一行诊断说明，按钮一律用
+  文字而非图标（`managers/failure_toolbar.py`）
+- **OCR 启动预热**：模型加载提前在启动阶段付掉，第一次截图不再卡这一下；空结果
+  自动 2x 放大重试一次，进度文案改为两阶段（`main.py`、`managers/ocr.py`）
+- **快捷键冲突强干预**：设置页给出冲突结论摘要 + 「一键换成可用组合」（程序探测
+  候选里第一个未被占用的组合填入输入框，保存后恢复原生注册）；有冲突时打开设置
+  直接落在「快捷键」页，托盘合并为一条通知（`main.py`、`managers/hotkey.py`）
+- **本地使用统计面板**：隐私页新增开关、摘要与「清空」，把埋点这件事摆在明面上
+  （`main.py`）
+- **UI 视觉回归**：`scratch/visual_check.py` 升级为 CI 可跑的
+  `tests/test_ui_visual_regression.py`（11 例：各状态离屏渲染 + 结构断言，
+  `ST_VISUAL_SHOTS=1` 才写 PNG），README 补上界面预览截图
+- **文档**：新增 `docs/dependency-upgrade-policy.md`（分层 / 流程 / 回滚 / 坑位）与
+  `docs/release-signing.md`（发布签名链路）
+
+### 变更
+- **快捷键默认值**：截图翻译 `alt+z` → `ctrl+alt+z`，仅截图 `ctrl+alt+z` →
+  `ctrl+alt+x`——`alt+z` 常被其它截图 / 剪贴板工具占用（`config.example.ini`）
+- **托盘交互**：左键单击 / 双击由「打开文本翻译页」改为直接开始截图翻译（主用途
+  一次点击直达），右键菜单按使用频率重排并加入「新手引导」「问题反馈」
+  （`managers/tray.py`）
+- **设置页分页**：原来六个分组堆在一张长表单里，现在拆成 常用 / 截图 / 快捷键 /
+  隐私 四页，每页自带滚动区，滚轮事件转交给所在页；操作行固定在标签页下方
+  （`main.py`）
+- **术语统一**：「纯截图」统一为「仅截图」；长截图在工具条与横幅上标注为
+  **实验特性**，README 补充已知局限（视频 / 动画、吸顶导航、懒加载占位会导致拼接
+  错位）（`managers/scroll_banner.py`、`README.md`）
+- **结果工具条**：文本 / 图片动作加分组小标题，底部脚注不再被截断
+  （`managers/overlay_toolbar.py`、`managers/result_render.py`）
+
+### 重构
+- **`managers/screenshot.py` 拆分**：长截图控制横幅 → `managers/scroll_banner.py`；
+  仅截图编辑态编排 → `managers/capture_session.py`（`CaptureSessionMixin`，
+  行为不变，方法仍挂在 `ScreenshotWidget` 上）；打包配置补齐新模块 hiddenimports
+- **依赖策略**：`constraints.txt` 与 `requirements.txt` 分层职责在文档中固化
+
+### 修复
+- 埋点区分「选区阶段取消」与「看完结果关闭」，修正仅截图路径被误记为
+  `translated` 模式；翻译链路支持 `cache_hit` / `served_by` / `used_fallback` /
+  `failed` 回填
+- 原生快捷键后端的重复占用告警降为 debug，埋点按「动作 + 组合键」去重上报
+- 引导与视觉回归用例覆盖 `_frozen_pixmap`，避免离屏渲染抓进真实桌面
+
 ## [v1.15.0] — 2026-12-25
 
 ### 新增
