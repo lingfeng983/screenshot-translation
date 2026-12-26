@@ -34,6 +34,7 @@ from .ocr import is_ocr_notice
 from .overlay_toolbar import OverlayToolbar
 from .pin_window import PinWindow
 from .qt_dispatcher import get_qt_app, qt_dispatcher
+from . import telemetry
 from .text_block import group_paragraphs
 from .thread_pool import thread_pool_manager
 from .translation import is_translation_failure
@@ -256,6 +257,8 @@ class ScreenshotManager:
         # 在途请求的取消令牌：新请求与遮罩关闭都要让旧的立刻收手
         self._inflight = []
         self._token_lock = threading.Lock()
+        # 本次遮罩会话的埋点上下文（遮罩关闭时由遮罩自己 finish）
+        self._session = None
 
     # ---- 在途请求的取消与时限 ----
 
@@ -399,10 +402,28 @@ class ScreenshotManager:
                 self._screenshot_widget = None
                 self._last_request = None
 
+            # 本次会话的埋点上下文：一次遮罩一条事件，阶段耗时与结果分类都记在它上面
+            preset_kind = 'interactive'
+            if preset == 'fullscreen':
+                preset_kind = 'fullscreen'
+            elif isinstance(preset, tuple) and preset and preset[0] == 'window':
+                preset_kind = 'window'
+            elif preset is not None:
+                preset_kind = 'repeat'
+            self._session = telemetry.start_session(
+                'capture' if capture_only else 'translate',
+                preset=preset_kind)
+            self._session.begin('overlay')
+
             # 创建截图窗口，保留强引用避免被GC回收；传入配置以读取遮罩参数
             self._screenshot_widget = ScreenshotWidget(
                 config_manager=self.config_manager, capture_only=capture_only,
                 preset=preset)
+            # 埋点会话在构造之后再挂上去：测试里的假遮罩不必跟着改签名
+            try:
+                self._screenshot_widget._telemetry = self._session
+            except AttributeError:
+                logger.debug("遮罩不支持埋点会话，本次不记录会话事件")
 
             # 连接信号
             widget = self._screenshot_widget
@@ -426,6 +447,20 @@ class ScreenshotManager:
             self._screenshot_widget.raise_()
             self._screenshot_widget.setFocus()
 
+            if self._session is not None:
+                self._session.end('overlay')
+                self._session.begin('select')
+                try:
+                    self._session.set(
+                        screens=len(self._screenshot_widget._screen_rects or []),
+                        cover_all=bool(
+                            self._screenshot_widget._cover_all_screens),
+                        grab_scale=round(
+                            float(self._screenshot_widget._grab_scale or 1.0), 3))
+                except AttributeError:
+                    # 假遮罩/精简遮罩没有这些属性：环境信息缺失不影响主流程
+                    logger.debug("遮罩未暴露屏幕信息，埋点跳过环境字段")
+
             logger.info("截图窗口已显示")
             # 遮罩是全屏置顶窗口：此时弹模态错误框会把用户卡在
             # “遮罩关不掉、框又看不见”的位置，失败文案改由遮罩内展示
@@ -437,6 +472,10 @@ class ScreenshotManager:
             if pending is None or not self._widget_is_live(pending):
                 # 遮罩没能立起来，恢复弹窗（否则错误提示从此静默）
                 error_handler.set_modal_allowed(True)
+                session, self._session = self._session, None
+                if session is not None and not session.finished:
+                    session.finish(outcome='abandoned',
+                                   close_reason='destroyed')
 
     @staticmethod
     def _widget_is_live(widget):
@@ -469,12 +508,17 @@ class ScreenshotManager:
         widget = self._screenshot_widget
         self._screenshot_widget = None
         self._last_request = None
+        session, self._session = self._session, None
         if widget is not None:
             try:
                 widget.close()
                 widget.deleteLater()
             except RuntimeError:
                 logger.debug("截图窗口已被销毁，跳过关闭")
+        # 兜底收尾：正常路径下遮罩在发信号/关闭之前已经 finish 过（幂等，不会写两条），
+        # 这里只保证"遮罩没能立起来/已被销毁"时事件不会悬着不落盘
+        if session is not None and not session.finished:
+            session.finish(outcome='abandoned', close_reason='destroyed')
 
     _MAX_BLOCK_REQUESTS = 8   # 逐块翻译的请求数上限，超过则退回整段翻译
     _BLOCK_TRANSLATE_WORKERS = 4  # 逐块兜底翻译的并发数（上限受块数约束）
@@ -497,6 +541,10 @@ class ScreenshotManager:
         if thread_pool_manager.submit(func, *args) is not None:
             return True
         logger.warning("后台任务提交失败（线程池不可用或已关闭）")
+        session = getattr(self, '_session', None)
+        if session is not None:
+            session.mark_outcome('submit_failed')
+            session.count('submit_failed')
         widget.show_failure('后台任务无法启动，请按 R 重试')
         return False
 
@@ -512,6 +560,13 @@ class ScreenshotManager:
         widget = self._screenshot_widget
         if widget is None:
             return
+        if self._session is not None:
+            self._session.end('select')
+            self._session.begin('ocr')
+            self._session.set(
+                region_w=int(region.width()), region_h=int(region.height()),
+                image_w=int(getattr(image, 'width', 0) or 0),
+                image_h=int(getattr(image, 'height', 0) or 0))
         self._last_request = (image, region)
         target_lang = widget.current_target_lang()
         self._submit_or_fail(
@@ -532,6 +587,8 @@ class ScreenshotManager:
         widget = self._screenshot_widget
         if widget is None or image is None:
             return
+        if self._session is not None:
+            self._session.count('capture_ocr')
         request_id = widget.current_request_id()
         if thread_pool_manager.submit(
                 self._run_ocr, widget, image, request_id) is None:
@@ -569,6 +626,8 @@ class ScreenshotManager:
         widget = self._screenshot_widget
         if widget is None or image is None:
             return
+        if self._session is not None:
+            self._session.count('scroll_capture')
         from .capture_scroll import POLL_MS, ScrollProgress
         request_id = widget.current_request_id()
         options = {
@@ -652,6 +711,9 @@ class ScreenshotManager:
             return
         image, region = self._last_request
         logger.info("按用户请求重试识别与翻译")
+        if self._session is not None:
+            self._session.count('retry')
+            self._session.begin('ocr')
         widget.set_result_busy(True)
         self._submit_or_fail(
             widget, self._process_region, widget, image, region,
@@ -670,6 +732,9 @@ class ScreenshotManager:
         if widget is None or not widget.has_result():
             return
         payload = widget.current_payload()
+        if self._session is not None:
+            self._session.count('retranslate')
+            self._session.begin('translate')
         widget.set_result_busy(True)
         self._submit_or_fail(
             widget, self._retranslate, widget, payload, target_lang,
@@ -679,20 +744,34 @@ class ScreenshotManager:
         """在池线程重走翻译链路，完成后回主线程更新结果"""
         updated = dict(payload)
         updated['target_lang'] = self._effective_lang(target_lang)
+        session = self._session
+        stats = {}
         try:
             updated['translated_text'] = self._translate_all(
-                payload['original_text'], target_lang, force_refresh, token)
+                payload['original_text'], target_lang, force_refresh, token,
+                stats=stats)
             # 把整段译文传给行级对齐：重译（跳过缓存）时不再重复请求同一段文本
             updated['block_texts'] = self._translate_blocks(
                 payload['blocks'], payload['original_text'], target_lang,
                 force_refresh, whole=updated['translated_text'], token=token)
             updated['error'] = self._translation_failure_message(
                 updated['translated_text'], updated['block_texts'])
+            updated['outcome'] = (
+                'translate_failed' if updated['error'] else 'success')
         except Exception as e:
             logger.error(f"重新翻译失败: {e}")
             updated['error'] = str(e)
+            updated['outcome'] = 'error'
         finally:
             self._finish_request(token)
+            if session is not None:
+                session.end('translate')
+                session.set(
+                    translated=len(updated.get('block_texts') or []),
+                    cache_hit=stats.get('cache_hit'),
+                    served_by=stats.get('served_by'),
+                    used_fallback=stats.get('used_fallback'),
+                    target_lang=updated.get('target_lang'))
         if token is not None and token.cancelled:
             logger.info("请求已被取消，不回投重译结果")
             return
@@ -706,6 +785,8 @@ class ScreenshotManager:
         if payload.get('request_id') != widget.current_request_id():
             logger.info("选区已重新框选，丢弃过期识别结果")
             return
+        if self._session is not None:
+            self._session.mark_outcome(payload.get('outcome'))
         if payload.get('error'):
             widget.show_failure(payload['error'])
         else:
@@ -731,36 +812,63 @@ class ScreenshotManager:
             'languages': self._target_languages(),
             'target_lang': self._effective_lang(target_lang),
             'request_id': request_id, 'error': None,
+            'outcome': None,
         }
+        session = self._session
+        stats = {}
         try:
             original_text, blocks = self._recognize(image, token)
             payload['original_text'] = original_text
             payload['blocks'] = blocks
+            if session is not None:
+                session.end('ocr')
+                session.set(blocks=len(blocks),
+                            ocr_chars=len(original_text or ''))
             # OCR 降级提示（图里没字/引擎不可用）是给用户看的话，不是原文：
             # 送翻译只会白等一次网络请求，还会把提示文本当译文展示
             if is_ocr_notice(original_text):
+                payload['outcome'] = (
+                    'empty' if '未识别到文字' in original_text
+                    else 'ocr_failed')
                 qt_dispatcher.dispatch_to_main_thread(
                     self._apply_result, widget, payload)
                 return
             if token is not None and token.cancelled:
                 logger.info("遮罩已关闭，放弃本次识别结果的后半段流程")
+                if session is not None:
+                    session.mark_outcome('canceled')
                 return
+            if session is not None:
+                session.begin('translate')
             payload['translated_text'] = self._translate_all(
-                original_text, target_lang, force_refresh, token)
+                original_text, target_lang, force_refresh, token, stats=stats)
             payload['block_texts'] = self._translate_blocks(
                 blocks, original_text, target_lang, force_refresh,
                 whole=payload['translated_text'], token=token)
             # 一条译文都没拿到时不能"展示原图"蒙过去：按失败处理，给可重试卡片
             payload['error'] = self._translation_failure_message(
                 payload['translated_text'], payload['block_texts'])
+            payload['outcome'] = (
+                'translate_failed' if payload['error'] else 'success')
         except Exception as e:
             error_handler.handle_error(e, "截图处理")
             payload['error'] = str(e)
+            payload['outcome'] = 'error'
         finally:
             self._finish_request(token)
+            if session is not None:
+                session.end('translate')
+                session.set(
+                    translated=len(payload.get('block_texts') or []),
+                    cache_hit=stats.get('cache_hit'),
+                    served_by=stats.get('served_by'),
+                    used_fallback=stats.get('used_fallback'),
+                    target_lang=payload.get('target_lang'))
 
         if token is not None and token.cancelled:
             logger.info("请求已被取消，不回投结果")
+            if session is not None:
+                session.mark_outcome('canceled')
             return
         qt_dispatcher.dispatch_to_main_thread(self._apply_result, widget, payload)
 
@@ -784,7 +892,8 @@ class ScreenshotManager:
         logger.info(f"OCR完成：{len(text)} 字符，{len(blocks)} 行块")
         return text, blocks
 
-    def _translate_all(self, text, target_lang, force_refresh=False, token=None):
+    def _translate_all(self, text, target_lang, force_refresh=False, token=None,
+                       stats=None):
         """翻译整段文本，失败时返回空串而不抛出"""
         if self.translation_manager is None or not (text or '').strip():
             return ''
@@ -794,6 +903,8 @@ class ScreenshotManager:
                 # 共用同一条链的时限与取消信号：逐块并发翻译时不会各等各的
                 kwargs['cancel_event'] = token.cancel_event
                 kwargs['deadline'] = token.deadline
+            if stats is not None:
+                kwargs['stats'] = stats
             return self.translation_manager.perform_translation(
                 text, force_refresh=force_refresh, target_lang=target_lang,
                 **kwargs)
@@ -938,7 +1049,8 @@ class ScreenshotWidget(QWidget):
     # 信号：请求长截图（携带抓帧上下文与首帧图）
     scroll_requested = pyqtSignal(object, object)
 
-    def __init__(self, config_manager=None, capture_only=False, preset=None):
+    def __init__(self, config_manager=None, capture_only=False, preset=None,
+                 telemetry_session=None):
         """
         初始化截图窗口
 
@@ -947,11 +1059,18 @@ class ScreenshotWidget(QWidget):
                 不传时使用默认值
             capture_only (bool): True 时框选后进入编辑态，不发起识别与翻译
             preset: 预设选区（见 ScreenshotManager.start_capture）
+            telemetry_session: 本次遮罩的埋点会话（telemetry.Session）；
+                不传时用一个只计时不落盘的空会话，接口保持一致
         """
         super().__init__()
         self.capture_only = bool(capture_only)
         self.config_manager = config_manager
         self._preset = preset
+        # 埋点会话：遮罩自己负责 finish（取消 / 看完关闭 / 复制后收起），
+        # 这样结束原因才准确；管理器只在遮罩没能立起来时兜底收尾
+        self._telemetry = telemetry_session or telemetry.NullSession(
+            'capture' if capture_only else 'translate',
+            telemetry.new_session_id())
 
         # 纯截图编辑态
         self._capture_edit = False
@@ -1748,8 +1867,14 @@ class ScreenshotWidget(QWidget):
             self._ensure_toolbar(payload)
         self.setCursor(QCursor(Qt.ArrowCursor))
         self.update()
-        logger.info(f"遮罩结果已展示：{len(self._blocks)} 行块，"
-                    f"{len(payload.get('block_texts') or [])} 行译文，模式 {self._mode}")
+        if self.capture_only:
+            # 仅截图路径进的是编辑态，不存在"行块/译文/展示模式"，
+            # 写成 translated 会让日志与统计误以为翻译成功了
+            logger.info("截图编辑态就绪（仅截图，不识别不翻译）")
+        else:
+            logger.info(f"遮罩结果已展示：{len(self._blocks)} 行块，"
+                        f"{len(payload.get('block_texts') or [])} 行译文，"
+                        f"模式 {self._mode}")
 
     def show_failure(self, message):
         """识别/翻译失败：保留选区并给出可重试的错误卡片"""
@@ -2556,6 +2681,8 @@ class ScreenshotWidget(QWidget):
         """切换三态展示并同步工具条选中态"""
         if mode not in result_render.MODES:
             return
+        if mode != self._mode:
+            self._telemetry_count('mode_switch')
         self._mode = mode
         if self._toolbar is not None:
             self._toolbar.set_mode(mode, emit=False)
@@ -2620,6 +2747,7 @@ class ScreenshotWidget(QWidget):
             if ok:
                 label = '译文' if kind == 'translated' else '原文'
                 logger.info(f"已复制{label}文本到剪贴板")
+                self._telemetry_count('copy_text')
                 QTimer.singleShot(0, self._finish_after_copy)
 
         clipboard.set_text_later(text, on_done=done)
@@ -2639,6 +2767,7 @@ class ScreenshotWidget(QWidget):
             """确认写入生效才记"已复制"，失败由 clipboard 模块记警告日志"""
             if ok:
                 logger.info("已复制翻译结果到剪贴板")
+                self._telemetry_count('copy_text')
                 QTimer.singleShot(0, self._finish_after_copy)
 
         clipboard.set_text_later(text, on_done=done)
@@ -2736,10 +2865,12 @@ class ScreenshotWidget(QWidget):
             top_left=rect.topLeft() + self._desktop_rect.topLeft(),
             title='钉住的截图' if self.capture_only else '钉住的翻译结果',
             config_manager=self.config_manager)
+        self._telemetry_count('pin')
         logger.info("结果已钉到屏幕")
 
     def _save_result(self):
         """保存当前展示模式的结果图（Ctrl+S）"""
+        self._telemetry_count('save_image')
         self._save_pixmap(self._render_result_pixmap())
 
     def _save_image(self, kind):
@@ -2747,6 +2878,7 @@ class ScreenshotWidget(QWidget):
         pixmap = self._image_pixmap(kind)
         if pixmap is None:
             return
+        self._telemetry_count('save_image')
         if self.capture_only:
             self._save_capture_pixmap(pixmap, title='保存截图')
         elif kind == 'translated':
@@ -2765,6 +2897,7 @@ class ScreenshotWidget(QWidget):
             if ok:
                 label = '译图' if kind == 'translated' else '原图'
                 logger.info(f"已复制{label}到剪贴板")
+                self._telemetry_count('copy_image')
                 QTimer.singleShot(0, self._finish_after_copy)
 
         clipboard.set_pixmap_later(pixmap, on_done=done)
@@ -3288,6 +3421,9 @@ class ScreenshotWidget(QWidget):
         Args:
             event (QCloseEvent): Qt 关闭事件对象
         """
+        # 兜底收尾：正常关闭路径（取消 / 看完 / 复制）此前已经 finish 过，
+        # 这里是给"被外部直接关掉/退出程序"留的出口，事件不会悬着不落盘
+        self._finish_telemetry('destroyed')
         self._frozen_pixmap = None
         self._crop_pixmap = None
         self.full_screen = None
@@ -3310,17 +3446,46 @@ class ScreenshotWidget(QWidget):
             self._pref_timer = None
         super().closeEvent(event)
 
+    def _telemetry_count(self, name, step=1):
+        """记一次用户动作（copy_text / save_image / pin / mode_switch …）"""
+        session = getattr(self, '_telemetry', None)
+        if session is not None:
+            session.count(name, step)
+
+    def _finish_telemetry(self, close_reason, outcome=None):
+        """
+        收尾本次会话的埋点（幂等）
+
+        必须在发取消信号 / 关闭之前调用：管理器收到信号后会走兜底收尾，
+        由遮罩先 finish 才能把结束原因写准。
+        """
+        session = getattr(self, '_telemetry', None)
+        if session is not None and not session.finished:
+            session.finish(outcome=outcome, close_reason=close_reason)
+
     def _finish_after_copy(self):
         """复制成功后收起遮罩：内容已在剪贴板，留着只会继续挡屏"""
         logger.info("内容已复制到剪贴板，关闭截图遮罩")
+        self._finish_telemetry('copied')
         self.screenshot_canceled.emit()
         self.close()
 
     def _cancel_screenshot(self):
         """
         取消截图
+
+        日志与埋点必须区分两种"关闭"：还没出结果就放弃，与看完结果后收起。
+        混在一起既看不出真实放弃率，也让耗时与漏斗统计失真。
         """
-        logger.info("用户取消截图")
+        if self._result is not None or self._error or self._loading:
+            logger.info("结果态关闭遮罩（用户看完了结果）")
+            self._finish_telemetry('result_closed')
+        elif self._capture_edit:
+            logger.info("截图编辑态关闭遮罩")
+            self._finish_telemetry('edit_closed')
+        else:
+            logger.info("选区阶段取消截图（未产生结果）")
+            self._finish_telemetry('canceled', outcome='canceled')
         # 发送取消信号
         self.screenshot_canceled.emit()
         # 关闭窗口

@@ -25,6 +25,7 @@ from .hotkey_native import (
     HOTKEY_ID_FULLSCREEN, HOTKEY_ID_WINDOW, HOTKEY_ID_REPEAT,
     NativeHotkeyBackend, parse_hotkey)
 from .qt_dispatcher import qt_dispatcher
+from . import telemetry
 
 logger = logging.getLogger('screenshot-translation')
 
@@ -86,6 +87,8 @@ class HotkeyManager:
         }
         self.native_backend = NativeHotkeyBackend(
             hotkey_id=hotkey_ids[self.action])
+        # 已上报过冲突的「动作 + 组合键」，避免看门狗重试把事件刷成上百条
+        self._conflict_reported = set()
 
         logger.debug("全局快捷键管理器初始化")
 
@@ -197,9 +200,27 @@ class HotkeyManager:
                 self.last_error = ''
                 logger.info(f"快捷键已用系统原生接口注册: {self.hotkey}")
                 return True
+            self._report_conflict_once()
         except Exception as e:
             logger.warning(f"原生快捷键注册异常，回退键盘钩子: {e}")
         return False
+
+    def _report_conflict_once(self):
+        """
+        快捷键被占用只记一次埋点事件
+
+        看门狗会每 15 秒重试一次原生注册，同一个组合键的冲突可能重复上百次；
+        事件按「动作 + 组合键」去重，统计到的才是"有多少个键长期冲突"。
+        """
+        if not getattr(self.native_backend, 'conflict', False):
+            return
+        key = (self.action, self.hotkey)
+        if key in self._conflict_reported:
+            return
+        self._conflict_reported.add(key)
+        telemetry.record_event(
+            'hotkey_conflict', action=self.action, hotkey=self.hotkey,
+            fallback='keyboard_hook')
 
     def _register_keyboard(self):
         """

@@ -31,7 +31,7 @@ from PyQt5.QtWidgets import (
 # 配置日志（全局唯一入口，其他模块只使用 logging.getLogger）
 # 日志路径按运行形态定位：源码→项目根，exe→~/.screenshot-translation（可写）
 from managers import (app_paths, autostart, result_render, single_instance,
-                      styles, update_checker, update_installer)
+                      styles, telemetry, update_checker, update_installer)
 from managers.hotkey_native import parse_hotkey
 from managers.provider_common import redact_url_query
 from managers.toolbar_combo import ChevronComboBox
@@ -391,6 +391,8 @@ class MainApp:
 
             # 配置管理器先就位，界面固定使用浅色主题
             self.config_manager = ConfigManager()
+            # 本地埋点开关跟随配置（只写本机事件文件，不含文本内容、不联网）
+            telemetry.set_enabled(self.config_manager.is_telemetry_enabled())
             self._apply_privacy_settings()
             styles.apply_app(self.app)
             self._apply_app_icon()

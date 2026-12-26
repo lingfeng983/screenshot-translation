@@ -203,7 +203,7 @@ class TranslationManager(ProviderChainManager):
         return TARGET_LANGUAGES
 
     def perform_translation(self, text, force_refresh=False, target_lang=None,
-                            cancel_event=None, deadline=None):
+                            cancel_event=None, deadline=None, stats=None):
         """
         执行翻译（带缓存支持）
 
@@ -215,6 +215,9 @@ class TranslationManager(ProviderChainManager):
                 重画选区）时置位，链路立刻收手，不再重试也不再往下降级
             deadline (float 或 None): 整体截止时间戳；逐块并发翻译时由调用方
                 传入同一个时限，None时按本类的链时限自算
+            stats (dict 或 None): 调用方自带的统计字典，调用后会被就地补上
+                cache_hit / served_by / used_fallback / failed / calls，
+                供埋点使用（并发调用时每个调用方各传各的，互不干扰）
 
         Returns:
             str: 翻译后的文本
@@ -227,6 +230,9 @@ class TranslationManager(ProviderChainManager):
         if deadline is None:
             deadline = time.monotonic() + self.chain_deadline
 
+        if stats is not None:
+            stats['calls'] = stats.get('calls', 0) + 1
+
         logger.info(f"开始翻译，API类型: {self.api_type}，目标语言: {effective_target}，"
                     f"强制刷新: {force_refresh}")
 
@@ -234,13 +240,26 @@ class TranslationManager(ProviderChainManager):
         if not force_refresh:
             cached_result = self._get_cached(text, effective_target)
             if cached_result is not None:
+                if stats is not None:
+                    stats['cache_hit'] = True
+                    stats['served_by'] = 'cache'
+                    stats['failed'] = False
                 logger.info("使用缓存的翻译结果")
                 return cached_result
+
+        if stats is not None:
+            stats['cache_hit'] = False
 
         try:
             result, serving_api = self._dispatch_with_serving(
                 text, effective_target, deadline=deadline,
                 cancel_event=cancel_event)
+
+            if stats is not None:
+                stats['served_by'] = serving_api
+                stats['used_fallback'] = bool(
+                    serving_api and serving_api != self.api_type)
+                stats['failed'] = self._is_failure(result)
 
             # 缓存按“真正出译文的引擎”记账：记在配置引擎名下，兜底引擎的
             # 译文就会顶着主引擎的名字被长期复用，换了密钥也看不出来
@@ -254,6 +273,9 @@ class TranslationManager(ProviderChainManager):
             # 这段跑在线程池里：print_exc 只会打到 stderr（打包后连控制台
             # 都没有），必须进日志才查得到
             logger.exception(f"翻译失败: {e}")
+            if stats is not None:
+                stats['failed'] = True
+                stats['served_by'] = None
             return error_handler.handle_translation_error(e)
 
     @property

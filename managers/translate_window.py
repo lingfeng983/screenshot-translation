@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 )
 
-from . import clipboard, styles
+from . import clipboard, styles, telemetry
 from .providers.base import TARGET_LANGUAGES
 from .qt_dispatcher import qt_dispatcher
 from .thread_pool import thread_pool_manager
@@ -146,6 +146,8 @@ class TranslateWindow(QDialog):
         super().__init__()
         self.main_app = main_app
         self._request_id = 0
+        # 本次打开窗口的埋点会话（showEvent 里按需新建，closeEvent 收尾）
+        self._telemetry = None
         # 当前在飞的请求是否还在等结果（决定关闭时是否要作废）
         self._busy = False
         # 最近一次已提交的 (原文, 目标语言)：同一份文本不重复自动翻译
@@ -441,6 +443,9 @@ class TranslateWindow(QDialog):
         def done(ok):
             try:
                 if ok:
+                    session = getattr(self, '_telemetry', None)
+                    if session is not None:
+                        session.count('copy_text')
                     self._set_status('已复制')
                     QTimer.singleShot(1200, self._clear_status)
                 else:
@@ -506,17 +511,43 @@ class TranslateWindow(QDialog):
         if manager is None:
             self._deliver(request_id, '', '翻译管理器未就绪')
             return
+        session = self._telemetry
+        stats = {}
+        if session is not None:
+            session.count('translate_request')
+            session.begin('translate')
         try:
-            result = manager.perform_translation(text, target_lang=target_lang)
+            result = manager.perform_translation(
+                text, target_lang=target_lang, stats=stats)
         except Exception as e:
             logger.exception(f"文本翻译失败: {e}")
+            self._telemetry_set(failed=True, source_chars=len(text))
             self._deliver(request_id, '', f"翻译失败：{e}")
             return
+        finally:
+            if session is not None:
+                session.end('translate')
+                session.set(
+                    cache_hit=stats.get('cache_hit'),
+                    served_by=stats.get('served_by'),
+                    used_fallback=stats.get('used_fallback'),
+                    source_chars=len(text))
 
         if is_translation_failure(result):
+            self._telemetry_set(outcome='translate_failed')
             self._deliver(request_id, '', '翻译失败，请检查网络或接口配置')
             return
+        self._telemetry_set(outcome='success')
         self._deliver(request_id, result or '', '')
+
+    def _telemetry_set(self, outcome=None, **fields):
+        """把结果分类/字段记到当前会话（窗口还没开过会话时静默忽略）"""
+        session = getattr(self, '_telemetry', None)
+        if session is None:
+            return
+        if outcome:
+            session.mark_outcome(outcome)
+        session.set(**fields)
 
     def _deliver(self, request_id, text, error):
         """把结果投回主线程（窗口可能已经关掉了）"""
@@ -575,8 +606,11 @@ class TranslateWindow(QDialog):
     # ------------------------------------------------------------------
 
     def showEvent(self, event):
-        """每次打开都把焦点放到输入框"""
+        """每次打开都把焦点放到输入框；每次打开算一次新的埋点会话"""
         super().showEvent(event)
+        session = getattr(self, '_telemetry', None)
+        if session is None or session.finished:
+            self._telemetry = telemetry.start_session('text')
         self.source_edit.setFocus()
 
     def closeEvent(self, event):
@@ -585,4 +619,7 @@ class TranslateWindow(QDialog):
         self._auto_pending = False
         self._request_id += 1
         self._set_busy(False)
+        session = getattr(self, '_telemetry', None)
+        if session is not None and not session.finished:
+            session.finish(close_reason='window_closed')
         super().closeEvent(event)

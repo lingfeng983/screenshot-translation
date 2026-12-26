@@ -154,6 +154,7 @@ class ConfigManager:
         ('Overlay', '_set_overlay_defaults'),
         ('Capture', '_set_capture_defaults'),
         ('OCR', '_set_ocr_defaults'),
+        ('Telemetry', '_set_telemetry_defaults'),
     )
 
     def _migrate_sections(self):
@@ -276,6 +277,22 @@ class ConfigManager:
         self._set_capture_defaults()
         # OCR 默认配置
         self._set_ocr_defaults()
+        # 本地埋点默认配置
+        self._set_telemetry_defaults()
+
+    def _set_telemetry_defaults(self):
+        """
+        设置 [Telemetry] 段默认配置值
+
+        只写本地事件文件（耗时/计数/结果分类），不含任何文本内容，也不联网；
+        默认开启是为了让「改了之后到底有没有变好」可被验证，用户可在设置页关掉。
+        """
+        if not self.config.has_section('Telemetry'):
+            self.config.add_section('Telemetry')
+        else:
+            return
+
+        self.config.set('Telemetry', 'enabled', 'true')
 
     def _set_translation_defaults(self):
         """
@@ -855,6 +872,24 @@ class ConfigManager:
     def set_translation_warmup_enabled(self, enabled):
         """设置启动预热开关"""
         self._set_privacy_bool('warm_up', enabled)
+
+    # ---- 本地埋点 ----
+    #
+    # 只写本地 events.jsonl（耗时/计数/结果分类，不含任何文本内容，不联网）。
+    # 关闭后进程内仍照常计时，只是 finish() 不再落盘。
+
+    def is_telemetry_enabled(self):
+        """是否把会话埋点写入本地事件文件"""
+        try:
+            return self.config.getboolean('Telemetry', 'enabled', fallback=True)
+        except ValueError:
+            logger.warning("Telemetry.enabled 不是合法布尔值，按默认 True 处理")
+            return True
+
+    def set_telemetry_enabled(self, enabled):
+        """开关本地埋点"""
+        self._set('Telemetry', 'enabled', str(bool(enabled)).lower())
+        self.save_config()
 
     # 其他API配置方法
     #

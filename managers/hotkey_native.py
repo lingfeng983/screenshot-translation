@@ -244,6 +244,8 @@ class NativeHotkeyBackend:
         self._registered = False
         # 最近一次失败原因，供上层提示用户
         self.last_error = ''
+        # 冲突重试次数：看门狗每 15 秒重试一次，重复告警只会刷日志
+        self.conflict_count = 0
 
     def _handle(self):
         """取得 user32 句柄"""
@@ -299,7 +301,7 @@ class NativeHotkeyBackend:
             if not handle.RegisterHotKey(None, self._hotkey_id, modifiers, vk_code):
                 self.last_error = self._register_failure_reason(
                     hotkey, self._failure_code(used_err_capturing))
-                logger.warning(self.last_error)
+                self._log_register_failure(self.last_error)
                 return False
 
             # 系统这边已经占上了，先记账：此后任何一步抛错时 unregister()
@@ -315,6 +317,7 @@ class NativeHotkeyBackend:
             # Qt 就再也不回调，所以必须先存进 self 再安装
             app.installNativeEventFilter(self._filter)
             self.last_error = ''
+            self.conflict_count = 0
             return True
         except Exception as e:
             self.last_error = f"原生快捷键注册异常: {e}"
@@ -326,6 +329,22 @@ class NativeHotkeyBackend:
     def conflict(self):
         """最近一次注册失败是否因快捷键被其它程序占用"""
         return '占用' in self.last_error
+
+    def _log_register_failure(self, message):
+        """
+        记录注册失败：冲突只告警第一次，其余降为 debug
+
+        看门狗每 15 秒就会重试一次原生注册，被占用时同一条告警会刷满日志，
+        真正需要用户看到的只有第一眼那一条。
+        """
+        if self.conflict:
+            self.conflict_count += 1
+            if self.conflict_count == 1:
+                logger.warning(message)
+            else:
+                logger.debug(f"{message}（第 {self.conflict_count} 次重试）")
+            return
+        logger.warning(message)
 
     def _failure_code(self, used_err_capturing):
         """
