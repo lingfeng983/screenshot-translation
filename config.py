@@ -344,6 +344,9 @@ class ConfigManager:
 
         self.config.set('Startup', 'minimize_to_tray', 'true')  # 默认最小化到托盘
         self.config.set('Startup', 'auto_start', 'false')       # 默认不开机自启动
+        # 新装用户默认要过一遍三步引导；老配置缺这一项时按"已看过"处理，
+        # 不会突然给升级用户弹一个从没见过的窗口
+        self.config.set('Startup', 'onboarding_done', 'false')
 
     def _set_update_defaults(self):
         """设置 [Update] 段默认配置值"""
@@ -750,6 +753,33 @@ class ConfigManager:
             minimize (bool): 是否最小化到托盘
         """
         self._set('Startup', 'minimize_to_tray', str(minimize).lower())
+        self.save_config()
+
+    def is_onboarding_done(self):
+        """
+        是否已看过新手引导
+
+        老配置里没有这一项时按"已看过"处理：升级用户不该被一个从没见过的
+        弹窗打断；只有全新安装（配置由默认值生成）才会是 false。
+
+        Returns:
+            bool: 是否已看过；值不是合法布尔字面量时按默认 true
+        """
+        try:
+            return self.config.getboolean('Startup', 'onboarding_done',
+                                          fallback=True)
+        except ValueError:
+            logger.warning("Startup.onboarding_done 不是合法布尔值，按默认 true 处理")
+            return True
+
+    def set_onboarding_done(self, done):
+        """
+        记录新手引导已看过（看完或跳过都算）
+
+        Args:
+            done (bool): 是否已看过
+        """
+        self._set('Startup', 'onboarding_done', str(bool(done)).lower())
         self.save_config()
 
     def is_auto_start(self):

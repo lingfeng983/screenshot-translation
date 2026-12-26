@@ -85,6 +85,7 @@ def make_overlay(capture_only=True, page=PAGE):
     """搭一个遮罩，底图左白右深，便于看出选区取景是否正确"""
     from PIL import Image, ImageDraw
 
+    from managers import result_render
     from managers.screenshot import ScreenshotWidget
 
     widget = ScreenshotWidget(capture_only=capture_only)
@@ -97,6 +98,9 @@ def make_overlay(capture_only=True, page=PAGE):
         draw.line((0, y, page[0], y), fill=(200, 210, 225))
     draw.rectangle((60, 60, 260, 180), outline=(220, 60, 60), width=3)
     widget.full_screen = image
+    # 构造时已经抓过一次真实桌面并缓存成冻结底图；不覆盖的话渲染出来的
+    # 背景是本机桌面（会把壁纸带进文档截图里），选区却用合成图，两者对不上
+    widget._frozen_pixmap = result_render.pil_to_qpixmap(image, dpr=1.0)
     widget._grab_scale = 1.0
     widget._grab_scale_y = 1.0
     widget.screen_width, widget.screen_height = page
@@ -395,3 +399,23 @@ def test_translate_window_renders(qapp):
     qapp.processEvents()
     grab(window, '61_translate_window_input')
     window.close()
+
+
+def test_onboarding_dialog_renders_every_step(qapp):
+    """新手引导三屏都能渲染，且每屏文案非空"""
+    from config import ConfigManager
+    from managers.onboarding import OnboardingDialog
+
+    dialog = OnboardingDialog(ConfigManager())
+    dialog.show()
+    qapp.processEvents()
+    try:
+        for index in range(dialog.step_count):
+            dialog._index = index
+            dialog._render()
+            qapp.processEvents()
+            assert dialog.body_label.text().strip(), f"第 {index + 1} 屏没有正文"
+            grab(dialog, f'7{index}_onboarding_step_{index + 1}')
+    finally:
+        dialog.close()
+

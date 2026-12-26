@@ -1542,20 +1542,21 @@ def test_clipboard_write_verified():
     print("✅ 剪贴板写入校验与重试测试通过\n")
 
 
-def test_tray_activation_opens_translate_page():
-    """托盘左键单击/双击都打开文本翻译页，不再触发截图或设置"""
+def test_tray_activation_starts_screenshot_translation():
+    """托盘左键单击/双击都直接开始截图翻译，不再打开文本翻译页或设置"""
     print("=== 测试托盘左键行为 ===")
     from managers.tray import SystemTrayManager
 
     class FakeShot:
         def __init__(self):
             self.started = 0
+            self.captured = 0
 
         def start_screenshot(self):
             self.started += 1
 
         def start_capture(self):
-            self.started += 1
+            self.captured += 1
 
     class FakeApp:
         def __init__(self):
@@ -1570,18 +1571,18 @@ def test_tray_activation_opens_translate_page():
 
     tray = SystemTrayManager(main_app=FakeApp(), screenshot_manager=FakeShot())
 
-    # 单击
+    # 单击：主用途就该在一次点击之内
     tray._on_tray_activate()
-    assert tray.main_app.translate_opened == 1, "单击应打开文本翻译页"
-    assert tray.screenshot_manager.started == 0, "单击不该再触发截图"
+    assert tray.screenshot_manager.started == 1, "单击应开始截图翻译"
+    assert tray.main_app.translate_opened == 0, "单击不该打开文本翻译页"
     assert tray.main_app.config_opened == 0, "单击不该打开设置"
 
-    # 双击：两次激活各调一次，窗口复用只置前，不会叠出新窗口
+    # 双击：两次激活各触发一次，遮罩本身是单实例，不会叠出两层
     tray._on_tray_activate()
     tray._on_tray_activate()
-    assert tray.main_app.translate_opened == 3, "双击也应打开文本翻译页"
-    assert tray.screenshot_manager.started == 0, "双击不该再触发截图"
-    assert tray.main_app.config_opened == 0, "双击不该再打开设置"
+    assert tray.screenshot_manager.started == 3, "双击也应开始截图翻译"
+    assert tray.screenshot_manager.captured == 0, "左键不该走仅截图"
+    assert tray.main_app.translate_opened == 0, "左键不该打开文本翻译页"
     print("✅ 托盘左键行为测试通过\n")
 
 

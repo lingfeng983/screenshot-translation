@@ -21,7 +21,8 @@ except ImportError:
 
 from logging.handlers import RotatingFileHandler
 
-from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QLineEdit, QPushButton,
     QComboBox, QCheckBox, QGroupBox, QFormLayout, QMessageBox,
@@ -31,8 +32,9 @@ from PyQt5.QtWidgets import (
 
 # 配置日志（全局唯一入口，其他模块只使用 logging.getLogger）
 # 日志路径按运行形态定位：源码→项目根，exe→~/.screenshot-translation（可写）
-from managers import (app_paths, autostart, result_render, single_instance,
-                      styles, telemetry, update_checker, update_installer)
+from managers import (app_paths, autostart, feedback, onboarding, result_render,
+                      single_instance, styles, telemetry, update_checker,
+                      update_installer)
 from managers.hotkey_native import parse_hotkey
 from managers.provider_common import redact_url_query
 from managers.toolbar_combo import ChevronComboBox
@@ -767,6 +769,13 @@ class MainApp:
                 minimize_to_tray = self.config_manager.is_minimize_to_tray()
                 logger.info(f"启动行为: 最小化到托盘 = {minimize_to_tray}")
 
+                # 全新安装先过一遍三步引导：怎么用 / 接口要不要配 / 哪些联网。
+                # 引导里已经把快捷键与隐私讲清楚了，这一轮就不再叠加托盘通知。
+                if self.first_run and not self._onboarding_done():
+                    logger.info("首次运行：打开三步新手引导")
+                    self.open_onboarding()
+                    return
+
                 if not minimize_to_tray:
                     # 显示配置窗口
                     self.open_config_window()
@@ -817,6 +826,14 @@ class MainApp:
             except Exception as e:
                 logger.debug(f"读取{label}冲突状态失败: {e}")
         return conflicts
+
+    def _onboarding_done(self):
+        """是否已看过新手引导（配置缺失或读失败时按"已看过"，不打扰老用户）"""
+        try:
+            return self.config_manager.is_onboarding_done()
+        except Exception as e:
+            logger.warning(f"读取新手引导状态失败: {e}")
+            return True
 
     def _notify_hotkey_conflict(self):
         """
@@ -949,6 +966,55 @@ class MainApp:
             self.config_window = None
             return None
         return window
+
+    def open_onboarding(self):
+        """打开三步新手引导，非主线程调用时自动调度到主线程执行"""
+        logger.info("打开新手引导")
+        try:
+            qt_dispatcher.dispatch_to_main_thread(self._open_onboarding_main_thread)
+        except Exception:
+            logger.exception("打开新手引导失败")
+
+    def _open_onboarding_main_thread(self):
+        """在主线程弹出引导（看完或跳过都会写下 onboarding_done）"""
+        try:
+            onboarding.show_onboarding(self.config_manager)
+        except Exception as e:
+            logger.exception("新手引导打开失败")
+            QMessageBox.warning(None, "新手引导", f"打开引导失败：{e}")
+
+    def export_feedback_package(self):
+        """打包脱敏日志并把位置告诉用户（不联网、不自动上传）"""
+        try:
+            qt_dispatcher.dispatch_to_main_thread(
+                self._export_feedback_package_main_thread)
+        except Exception:
+            logger.exception("打包反馈日志失败")
+
+    def _export_feedback_package_main_thread(self):
+        """在主线程生成反馈包并弹窗告知路径"""
+        try:
+            path, error = feedback.build_package()
+        except Exception as e:
+            logger.exception("生成反馈包异常")
+            QMessageBox.warning(None, "问题反馈", f"生成反馈包失败：{e}")
+            return
+        if not path:
+            QMessageBox.warning(None, "问题反馈", error or "生成反馈包失败")
+            return
+
+        box = QMessageBox(None)
+        box.setWindowTitle("问题反馈")
+        box.setIcon(QMessageBox.Information)
+        box.setText("已生成脱敏后的反馈包（不含任何识别/翻译文字与密钥）。")
+        box.setInformativeText(
+            f"文件位置：\n{path}\n\n"
+            "请先自己打开看一眼，再决定是否附到 issue 里。")
+        open_button = box.addButton("打开所在文件夹", QMessageBox.ActionRole)
+        box.addButton("知道了", QMessageBox.AcceptRole)
+        box.exec_()
+        if box.clickedButton() is open_button:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path)))
 
     def open_translate_window(self):
         """打开文本翻译页，非主线程调用时自动调度到主线程执行"""

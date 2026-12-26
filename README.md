@@ -2,6 +2,24 @@
 
 > 📝 更新日志见 [CHANGELOG.md](CHANGELOG.md)
 
+## 🖼 界面预览
+
+| 框选 | 结果态（就地覆盖译文） | 失败态（可操作） |
+| --- | --- | --- |
+| ![框选](docs/screenshots/01-selecting.jpg) | ![结果态](docs/screenshots/02-translate-result.jpg) | ![失败态](docs/screenshots/03-failure-toolbar.jpg) |
+
+| 结果工具条（文本/图片分组） | 仅截图编辑态 | 新手引导 |
+| --- | --- | --- |
+| ![结果工具条](docs/screenshots/04-result-toolbar.jpg) | ![编辑态](docs/screenshots/05-capture-edit.jpg) | ![引导](docs/screenshots/09-onboarding.jpg) |
+
+| 设置 · 快捷键 | 设置 · 隐私与统计 | 文本翻译页 |
+| --- | --- | --- |
+| ![快捷键](docs/screenshots/06-settings-hotkeys.jpg) | ![隐私](docs/screenshots/07-settings-privacy.jpg) | ![文本翻译](docs/screenshots/08-translate-window.jpg) |
+
+> 以上截图由 `python scratch/visual_check.py` 离屏渲染生成（等价于跑
+> `tests/test_ui_visual_regression.py` 并设 `ST_VISUAL_SHOTS=1`），底图是合成网格，
+> 不含任何真实桌面内容；改动界面后重新生成即可。
+
 ## 🚀 快速开始
 
 ### 方式一：安装程序（推荐普通用户）
@@ -54,9 +72,10 @@ python main.py
 
 ### 1. 系统托盘操作
 程序启动后在系统托盘显示图标，交互方式：
-- **左键单击 / 双击图标** - 打开文本翻译页（重复点击只会把已打开的窗口置前）
-- **右键图标** - 菜单（开始截图翻译 / 仅截图（不翻译） / 全屏截图 / 活动窗口截图 /
-  重复上次区域 / 文本翻译 / 检查更新 / 设置 / 退出）
+- **左键单击 / 双击图标** - 直接开始截图翻译（主用途一次点击直达）
+- **右键图标** - 菜单（截图翻译 / 仅截图（不翻译） / 文本翻译 / 全屏截图 /
+  活动窗口截图 / 重复上次区域 / 新手引导 / 问题反馈（打包脱敏日志） /
+  检查更新 / 设置 / 退出）
 
 ### 2. 快捷键操作
 - **翻译快捷键**: 默认 `Ctrl+Alt+Z`（`global_hotkey`）— 框选后识别并就地翻译

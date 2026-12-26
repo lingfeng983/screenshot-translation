@@ -51,7 +51,7 @@ class SystemTrayManager:
             self.tray_icon = pystray.Icon(
                 "screenshot-translation",
                 image,
-                "截图翻译工具（左键文本翻译 · 右键菜单）",
+                "截图翻译工具（左键截图翻译 · 右键菜单）",
                 menu
             )
 
@@ -96,12 +96,15 @@ class SystemTrayManager:
         """
         创建托盘菜单
 
+        菜单按"多久用一次"排：主用途在最上面，辅助动作与低频项沉到底部。
+        左键直接开始截图翻译——这是这个工具被打开的唯一理由，多一次菜单点击
+        就是多一次放弃。
+
         Returns:
             pystray.Menu: 托盘菜单
         """
-        # 创建菜单项：
-        # 隐藏的 default 项捕获左键激活，单击和双击都打开文本翻译页
         menu_items = [
+            # 隐藏的 default 项捕获左键激活：单击与双击都直接开始截图翻译
             pystray.MenuItem(
                 "激活",
                 self._on_tray_activate,
@@ -109,13 +112,18 @@ class SystemTrayManager:
                 visible=False
             ),
             pystray.MenuItem(
-                "开始截图",
+                "截图翻译",
                 self._on_start_screenshot
             ),
             pystray.MenuItem(
                 "仅截图（不翻译）",
                 self._on_start_capture
             ),
+            pystray.MenuItem(
+                "文本翻译",
+                self._on_open_translate
+            ),
+            pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "全屏截图",
                 self._on_start_fullscreen
@@ -128,9 +136,14 @@ class SystemTrayManager:
                 "重复上次区域",
                 self._on_start_repeat
             ),
+            pystray.Menu.SEPARATOR,
             pystray.MenuItem(
-                "文本翻译",
-                self._on_open_translate
+                "新手引导",
+                self._on_open_onboarding
+            ),
+            pystray.MenuItem(
+                "问题反馈（打包脱敏日志）",
+                self._on_export_feedback
             ),
             pystray.MenuItem(
                 "检查更新",
@@ -153,17 +166,17 @@ class SystemTrayManager:
         """
         左键激活回调
 
-        Windows 上单击与双击都会走到这里：两种操作统一打开文本翻译页。
-        双击时第二击再调用一次也只是把已打开的窗口置前，不会叠出新窗口。
+        Windows 上单击与双击都会走到这里：两种操作统一开始截图翻译。
+        双击的第二击会被截图管理器的单实例/防抖吃掉，不会叠出两层遮罩。
         """
-        logger.info("托盘左键激活：打开文本翻译页")
-        self._on_open_translate()
+        logger.info("托盘左键激活：开始截图翻译")
+        self._on_start_screenshot()
 
     def _on_start_screenshot(self, icon=None, item=None):
         """
-        开始截图菜单项回调
+        截图翻译菜单项回调
         """
-        logger.info("托盘菜单：开始截图")
+        logger.info("托盘菜单：截图翻译")
         if self.screenshot_manager:
             try:
                 # 直接调用截图功能，避免线程池可能的问题
@@ -228,6 +241,31 @@ class SystemTrayManager:
                 logger.debug(traceback.format_exc())
         else:
             logger.error("主应用未初始化")
+
+    def _on_open_onboarding(self, icon=None, item=None):
+        """「新手引导」菜单项回调：重看三步上手引导"""
+        logger.info("托盘菜单：新手引导")
+        opener = getattr(self.main_app, 'open_onboarding', None) if self.main_app else None
+        if opener is None:
+            logger.warning("主应用未提供新手引导入口")
+            return
+        try:
+            opener()
+        except Exception as e:
+            logger.error(f"打开新手引导失败: {e}")
+
+    def _on_export_feedback(self, icon=None, item=None):
+        """「问题反馈」菜单项回调：打包脱敏日志并告诉用户文件在哪"""
+        logger.info("托盘菜单：问题反馈")
+        exporter = getattr(self.main_app, 'export_feedback_package',
+                           None) if self.main_app else None
+        if exporter is None:
+            logger.warning("主应用未提供反馈打包入口")
+            return
+        try:
+            exporter()
+        except Exception as e:
+            logger.error(f"打包反馈日志失败: {e}")
 
     def _on_check_update(self, icon=None, item=None):
         """
