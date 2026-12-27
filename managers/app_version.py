@@ -8,7 +8,7 @@
 读到的是同一个值。
 """
 
-APP_VERSION = '1.16.0'
+APP_VERSION = '1.16.1'
 
 
 def current_version():

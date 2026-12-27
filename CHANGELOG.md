@@ -2,7 +2,7 @@
 
 所有显著改动记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [Unreleased]
+## [v1.16.1] — 2026-12-27
 
 ### 变更
 - **撤销 / 重做图标**：重画为方向相反的回弯箭头（箭尖朝左 / 朝右），比原来的
