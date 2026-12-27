@@ -33,6 +33,7 @@ os.environ['PYTHONPATH'] = os.pathsep.join(
 datas = [
     ('resources/icon.png', 'resources'),
     ('resources/icon.ico', 'resources'),
+    ('resources/checkbox_check.svg', 'resources'),
     ('config.example.ini', '.'),
 ]
 # 发版脚本签名成功后写下的发布者证书指纹；客户端自动更新会强制核对它。

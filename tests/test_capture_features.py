@@ -67,6 +67,13 @@ def test_clear_and_cancel_icons_differ(qapp):
     assert trash != close, '清空与取消用了同一个图标'
 
 
+def test_undo_and_redo_icons_differ(qapp):
+    """撤销与重做是方向相反的回弯箭头，不能画成同一个"""
+    undo = vector_icons.icon('undo').pixmap(24, 24).toImage()
+    redo = vector_icons.icon('redo').pixmap(24, 24).toImage()
+    assert undo != redo, '撤销与重做用了同一个图标'
+
+
 # ---------------------------------------------------------------- 编辑控制器
 
 class _Host:
@@ -435,6 +442,57 @@ def test_scroll_max_height_respected():
         {'crop_box': (0, 0, 200, 200)}, frame, poll_ms=0, max_height=210,
         grabber=lambda _ctx: nxt)
     assert long_image.height <= 300
+
+
+def _repetitive_page():
+    """白底 + 等距重复排版：向上滚时底部条带容易在别处凑出假匹配"""
+    page = Image.new('RGB', (240, 2000), 'white')
+    draw = ImageDraw.Draw(page)
+    for y in range(0, 2000, 22):
+        draw.rectangle((12, y + 4, 12 + 60 + (y * 7) % 120, y + 12),
+                       fill=(30, 30, 30))
+        draw.rectangle((12, y + 15, 12 + 40 + (y * 3) % 150, y + 19),
+                       fill=(140, 140, 140))
+    return page
+
+
+def test_scroll_upward_frame_is_not_matched_as_overlap():
+    """向上滚的帧不能被误判成「向下滚的重叠」（重复排版页面是假匹配重灾区）"""
+    page = _repetitive_page()
+    below = page.crop((0, 180, 240, 380))
+    above = page.crop((0, 120, 240, 320))
+    assert capture_scroll.find_overlap(below, above) is None
+    assert capture_scroll.find_overlap(above, below) == 140
+
+
+def test_scroll_repeated_up_down_does_not_duplicate():
+    """多次上下滑动：已经拼过的内容不能再接一遍，长图只向下增长"""
+    page = _repetitive_page()
+    ys = [0, 60, 120, 180, 120, 60, 120, 180, 240, 300]
+    frames = [page.crop((0, y, 240, y + 200)) for y in ys]
+    finish = threading.Event()
+    progress = capture_scroll.ScrollProgress()
+    long_image = capture_scroll.capture_scrolling(
+        {'crop_box': (0, 0, 240, 200)}, frames[0], poll_ms=0,
+        max_height=5000, finish_event=finish, progress=progress,
+        grabber=_scripted(frames[1:], finish))
+    assert long_image.height == 500, '上下滑动把重复内容拼进了长图'
+    assert progress.segments == 6
+
+
+def test_scroll_after_scrolling_far_up_continues_down():
+    """滚回上面好几屏再滚下来：不拼重复内容，超过原底部后继续正常接上"""
+    page = _repetitive_page()
+    ys = [0, 60, 120, 180, 240, 300, 100, 0, 60, 120, 180, 240, 300, 360]
+    frames = [page.crop((0, y, 240, y + 200)) for y in ys]
+    finish = threading.Event()
+    progress = capture_scroll.ScrollProgress()
+    long_image = capture_scroll.capture_scrolling(
+        {'crop_box': (0, 0, 240, 200)}, frames[0], poll_ms=0,
+        max_height=5000, finish_event=finish, progress=progress,
+        grabber=_scripted(frames[1:], finish))
+    assert long_image.height == 560
+    assert progress.segments == 7
 
 
 # ---------------------------------------------------------------- OCR 取字

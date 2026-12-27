@@ -13,6 +13,8 @@
 
 import logging
 
+from . import app_paths
+
 logger = logging.getLogger('screenshot-translation')
 
 _LIGHT_PALETTE = {
@@ -48,8 +50,20 @@ def style_sheet():
     return _build_style_sheet(_LIGHT_PALETTE)
 
 
+def _check_icon_url():
+    """
+    复选框选中态的对勾图标 URL
+
+    QSS 的 url() 只认正斜杠路径，Windows 反斜杠要换掉；路径带空格时
+    QSS 需要引号包裹。图标随 resources 打包，源码态与安装包都能找到。
+    """
+    path = app_paths.resource_path('resources', 'checkbox_check.svg')
+    return path.replace('\\', '/')
+
+
 def _build_style_sheet(p):
     """按调色板拼装 QSS"""
+    check_icon = _check_icon_url()
     return f"""
 QWidget {{
     background-color: {p['window_bg']};
@@ -103,6 +117,20 @@ QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {{
 QLineEdit:disabled, QTextEdit:disabled {{
     color: {p['text_sub']};
     background-color: {p['input_pressed']};
+}}
+/* 数值框不展示上下箭头：按钮收成 0 尺寸，文本区占满整行 */
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+    width: 0px;
+    height: 0px;
+    border: none;
+    background: transparent;
+}}
+QSpinBox::up-arrow, QSpinBox::down-arrow,
+QDoubleSpinBox::up-arrow, QDoubleSpinBox::down-arrow {{
+    image: none;
+    width: 0px;
+    height: 0px;
 }}
 /* 快捷键录入框：只读、直接按键盘组合。聚焦时整块高亮，提示「正在接收按键」 */
 QLineEdit[hotkeyCapture="true"] {{ font-weight: 600; }}
@@ -165,10 +193,15 @@ QCheckBox::indicator {{
     background: {p['input_bg']};
 }}
 QCheckBox::indicator:hover {{ border-color: {p['accent']}; }}
+/* 选中态：蓝底 + 白色对勾（对勾是随包资源，QSS url() 需引号包住路径） */
 QCheckBox::indicator:checked {{
     background: {p['accent']};
     border-color: {p['accent']};
-    image: none;
+    image: url("{check_icon}");
+}}
+QCheckBox::indicator:checked:hover {{
+    background: {p['accent_hover']};
+    border-color: {p['accent_hover']};
 }}
 
 QSlider {{ background: transparent; }}

@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### 变更
+- **撤销 / 重做图标**：重画为方向相反的回弯箭头（箭尖朝左 / 朝右），比原来的
+  弧线 + 折线更易区分（`managers/vector_icons.py`）
+- **复选框选中态**：由纯色蓝方块改为蓝底白色对勾（随包资源
+  `resources/checkbox_check.svg`），悬停选中态同步提亮
+  （`managers/styles.py`、`screenshot-translator.spec`）
+- **数值框去掉上下箭头**：`QSpinBox` / `QDoubleSpinBox` 的增减按钮与箭头收成
+  0 尺寸，文本区占满整行（`managers/styles.py`）
+
 ### 修复
 - **CI 在 `QApplication` 构造处访问冲突崩溃**：无约束安装解析到上游新发布的
   `PyQt5 5.15.12`（cp310-abi3 轮子 + `PyQt5-sip 12.20.2`），在 Python 3.12 / 3.14
@@ -11,6 +20,15 @@
   CI 安装改用 `-c constraints.txt` 与发版验证过的版本保持完全一致，
   `requirements.txt` 同步排除 `PyQt5 5.15.12`
   （`.github/workflows/ci.yml`、`requirements.txt`）
+- **长截图上下反复滚动拼出重复内容**：只靠底部条带单向匹配时，向上滚动的帧在
+  重复排版/白底稀疏页面上也会凑出低分假匹配，被当成向下滚动又接一段，同一屏内容
+  因此在长图里重复出现。`find_overlap` 现在增加两层校验——整段重叠区的边缘结构
+  覆盖率（允许 ±1px 亚像素抖动，真滚动接近 1、错配明显偏低）与反向匹配分数
+  （当前帧底部在上一帧里能匹配得更好说明在往上滚），任一不过即视为没匹配上；
+  底部条带全为纯色时也不再随手取位置，而是逐段向上扩到有内容为止。
+  新增三例回归测试：向上帧不再被当成重叠、多次上下滑动长图只向下增长、
+  滚回多屏后再滚下来仍能继续接上（`managers/capture_scroll.py`、
+  `tests/test_capture_features.py`）
 
 ## [v1.16.0] — 2026-12-26
 

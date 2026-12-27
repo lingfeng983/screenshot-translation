@@ -1185,6 +1185,30 @@ def test_combo_qss_disables_border_triangle():
     assert 'width: 0px; height: 0px' in sheet
 
 
+def test_checkbox_checked_draws_checkmark_icon():
+    """复选框选中态是蓝底白对勾：QSS 引用的对勾资源必须存在"""
+    from managers import app_paths, styles
+
+    sheet = styles.style_sheet()
+    assert 'QCheckBox::indicator:checked {' in sheet
+    icon_path = app_paths.resource_path('resources', 'checkbox_check.svg')
+    assert os.path.isfile(icon_path), '对勾图标资源缺失，选中态会退回纯色方块'
+    assert icon_path.replace('\\', '/') in sheet, 'QSS 没有引用对勾图标'
+    checked_block = sheet.split('QCheckBox::indicator:checked {', 1)[1]
+    assert 'image: url(' in checked_block[:200], '选中态缺少对勾 image'
+
+
+def test_spinbox_qss_hides_up_down_arrows():
+    """数值框不展示上下箭头：按钮与箭头都收成 0 尺寸"""
+    from managers import styles
+
+    sheet = styles.style_sheet()
+    for cls in ('QSpinBox', 'QDoubleSpinBox'):
+        assert f'{cls}::up-button, {cls}::down-button' in sheet, f'{cls} 还有上下按钮'
+    arrows = sheet[sheet.index('QSpinBox::up-arrow'):][:400]
+    assert 'image: none' in arrows and 'width: 0px' in arrows
+
+
 def test_hotkey_edit_captures_keys_directly(win, qapp):
     """点进快捷键框后直接按键盘组合，输入框立刻变成该组合"""
     from PyQt5.QtCore import Qt

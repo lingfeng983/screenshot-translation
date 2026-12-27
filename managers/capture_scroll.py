@@ -7,6 +7,10 @@
 间隔抓帧，用上一段底部条带在新帧里做垂直模板匹配求重叠量，把新增的部分拼成
 一张长图。用户点「完成」（或再按一次截图快捷键）结束，点「取消」丢弃。
 
+只靠底部条带单向匹配时，向上滚动在重复排版/白底稀疏页面上也会凑出假重叠、
+把重复内容拼进长图；find_overlap 会再用整段重叠区的结构覆盖率与反向匹配分数
+校验，校验不过一律当作没匹配上。
+
 拼接部分（find_overlap / frame_diff / stitch_segments）是纯函数，不碰
 Win32 也不碰 Qt，可以离线单测；抓帧隔离在平台函数里。
 """
@@ -31,6 +35,14 @@ SIMILAR_THRESHOLD = 0.8
 MATCH_MAX_DISTANCE = 0.06
 # 新增内容少于该高度就没有拼接价值
 MIN_ADDED = 4
+# 底纹判定（灰度标准差）：纯色/近纯色条带在哪都能匹配出 0 分，不能拿来定位置
+MIN_TEXTURE_STD = 1.5
+# 重叠区结构校验：两帧重叠区做局部高频（文字/边框等边缘）二值化，允许 ±1 像素
+# 误差后互相覆盖率的阈值。真滚动（含亚像素抖动、轻微模糊）接近 1.0；向上滚动
+# 被误配时叠上来的是另一段内容，覆盖率明显偏低（白底稀疏页面约 0.5~0.9）
+EDGE_RECALL_MIN = 0.95
+# 局部高频阈值（灰度级）：只保留文字/线框这类结构，滤掉纯色块与缓慢渐变
+EDGE_CONTRAST = 10.0
 # 抓帧间隔：用户滚多久就抓多久，间隔太大容易一次滚过头出现断层
 POLL_MS = 120
 MAX_SEGMENTS = 400
@@ -86,13 +98,108 @@ def frame_diff(prev, cur):
     return float(np.abs(a - b).mean())
 
 
+def _texture(gray):
+    """条带纹理强度（灰度标准差）：纯色区域约 0，有文字/图形的区域明显大于 0"""
+    return float(gray.std())
+
+
+def _template_heights(strip_height, max_height):
+    """候选模板高度：底部条带起步，太素时逐段向上扩，去够到更上面的内容"""
+    heights = []
+    h = max(8, min(strip_height, max_height))
+    while h < max_height:
+        heights.append(h)
+        h += max(8, strip_height)
+    heights.append(max_height)
+    return heights
+
+
+def _edge_mask(gray):
+    """局部高频二值图：保留文字/边框等结构，压掉纯色背景与缓慢渐变"""
+    import cv2
+    import numpy as np
+    blur = cv2.GaussianBlur(gray, (0, 0), 2.0)
+    return (np.abs(gray - blur) > EDGE_CONTRAST).astype(np.uint8)
+
+
+def _verify_overlap(prev_gray, cur_gray, overlap):
+    """
+    结构校验候选重叠是否真的成立
+
+    候选 overlap 意味着 prev 末尾 overlap 行应与 cur 开头 overlap 行是同一段画面。
+    只靠底部条带的模板分数时，向上滚动会在重复排版/白底稀疏页面上凑出低分假匹配，
+    拼进去就是重复内容。这里把两帧的重叠区都转成边缘结构图，允许 ±1px 抖动后
+    互相覆盖，真滚动的覆盖率接近 1，错位拼接的覆盖率明显更低。
+
+    Args:
+        prev_gray (np.ndarray): 上一帧灰度（uint8）
+        cur_gray (np.ndarray): 当前帧灰度（uint8）
+        overlap (int): 候选重叠行数
+
+    Returns:
+        bool: 整段重叠关系是否成立
+    """
+    import cv2
+    import numpy as np
+
+    height = cur_gray.shape[0]
+    if overlap < 4 or overlap > height:
+        return False
+    a = prev_gray[-overlap:].astype(np.float32)
+    b = cur_gray[:overlap].astype(np.float32)
+    ea, eb = _edge_mask(a), _edge_mask(b)
+    total_a, total_b = int(ea.sum()), int(eb.sum())
+    if total_a == 0 or total_b == 0:
+        return False          # 重叠区没有可辨识的结构，无法确认
+    kernel = np.ones((3, 3), np.uint8)
+    cover_a = float(((ea > 0) & (cv2.dilate(eb, kernel) > 0)).sum()) / total_a
+    cover_b = float(((eb > 0) & (cv2.dilate(ea, kernel) > 0)).sum()) / total_b
+    return min(cover_a, cover_b) >= EDGE_RECALL_MIN
+
+
+def _reverse_score_better(prev_gray, cur_gray, forward_score, strip_height):
+    """
+    反向匹配分数是否更好（当前帧底部条带在上一帧里能更稳地找到）
+
+    向下滚动时当前帧底部是新内容，在上一帧里找不到；向上滚动时当前帧底部
+    正是上一帧里已有的内容，反向分数会明显更低。重复排版（等宽骨架条、
+    等距表格行）上即使结构校验也分不清时，靠方向再兜一层。
+
+    Args:
+        prev_gray/cur_gray (np.ndarray): 两帧灰度（uint8）
+        forward_score (float): 正向（prev 底部条带在 cur 中）的匹配分数
+        strip_height (int): 底部条带起始高度
+
+    Returns:
+        bool: 反向匹配是否更可信
+    """
+    import cv2
+    import numpy as np
+
+    max_h = min(cur_gray.shape[0], prev_gray.shape[0])
+    if max_h < 8:
+        return False
+    h = max(8, min(strip_height, max_h))
+    if _texture(cur_gray[-h:]) < MIN_TEXTURE_STD:
+        return False          # 当前帧底部是纯色，反查没有意义
+    template = np.ascontiguousarray(cur_gray[-h:])
+    try:
+        result = cv2.matchTemplate(prev_gray, template, cv2.TM_SQDIFF_NORMED)
+        score = float(cv2.minMaxLoc(result)[0])
+    except Exception as e:
+        logger.debug(f"反向匹配失败: {e}")
+        return False
+    return score < forward_score
+
+
 def find_overlap(prev, cur, strip_height=STRIP_HEIGHT):
     """
     求 cur 中「新内容」的起始 y
 
-    取 prev 底部 strip_height 行作为模板，用 cv2 的 TM_SQDIFF_NORMED 在
-    cur 里做一次垂直匹配（模板宽度=帧宽，结果只有一列，即所有候选 y 的
-    得分），取最像的位置。纯色区域也不会像 CCOEFF 那样给出伪高分。
+    取 prev 底部 strip_height 行作为模板（底部太素就逐段向上扩，够到有内容为止），
+    用 cv2 的 TM_SQDIFF_NORMED 在 cur 里做一次垂直匹配（模板宽度=帧宽，结果只有
+    一列，即所有候选 y 的得分），取最像的位置；再校验整段重叠结构、方向是否一致，
+    避免向上滚动在重复排版/稀疏页面上被误判成向下滚动而拼出重复内容。
 
     Args:
         prev (PIL.Image.Image): 前一帧
@@ -107,20 +214,32 @@ def find_overlap(prev, cur, strip_height=STRIP_HEIGHT):
 
     if prev is None or cur is None or prev.size != cur.size:
         return None
-    a = np.asarray(prev.convert('RGB'))[-strip_height:]
-    b = np.asarray(cur.convert('RGB'))
-    h, w = a.shape[:2]
-    if h < 8 or h >= b.shape[0] or w > b.shape[1]:
+    prev_gray = np.asarray(prev.convert('L'))
+    cur_gray = np.asarray(cur.convert('L'))
+    max_h = min(prev_gray.shape[0], cur_gray.shape[0] - MIN_ADDED)
+    if max_h < 8:
         return None
-    try:
-        result = cv2.matchTemplate(b, a, cv2.TM_SQDIFF_NORMED)
-        min_val, _max_val, min_loc, _max_loc = cv2.minMaxLoc(result)
-    except Exception as e:
-        logger.debug(f"模板匹配失败: {e}")
-        return None
-    if min_val > MATCH_MAX_DISTANCE:
-        return None
-    return int(min_loc[1]) + h
+    for h in _template_heights(strip_height, max_h):
+        if _texture(prev_gray[-h:]) < MIN_TEXTURE_STD:
+            continue      # 这一段还是纯色，再往上够一点
+        # 找到第一档有内容的模板就只试它：再往上扩只会更慢，也不会更准
+        a = np.ascontiguousarray(prev_gray[-h:])
+        try:
+            result = cv2.matchTemplate(cur_gray, a, cv2.TM_SQDIFF_NORMED)
+            min_val, _max_val, min_loc, _max_loc = cv2.minMaxLoc(result)
+        except Exception as e:
+            logger.debug(f"模板匹配失败: {e}")
+            return None
+        if min_val > MATCH_MAX_DISTANCE:
+            return None
+        overlap = int(min_loc[1]) + h
+        if not _verify_overlap(prev_gray, cur_gray, overlap):
+            return None
+        if min_val > 0.0 and _reverse_score_better(
+                prev_gray, cur_gray, min_val, strip_height):
+            return None
+        return overlap
+    return None
 
 
 def stitch_segments(segments):

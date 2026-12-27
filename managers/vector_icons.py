@@ -10,7 +10,7 @@
 
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import (
-    QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF)
+    QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF)
 
 _SIZE = 24
 _SCALE = 2
@@ -206,17 +206,24 @@ def _draw_eyedropper(painter, color):
 
 
 def _draw_undo(painter, color):
-    _stroke(painter, color)
-    painter.drawArc(QRectF(4.0, 5.0, 15.0, 14.0), 30 * 16, 250 * 16)
+    """撤销：向左回弯的箭头（横杆向右绕下再回折，箭尖朝左）"""
+    _stroke(painter, color, 1.7)
+    path = QPainterPath(QPointF(14.4, 8.6))
+    path.lineTo(4.4, 8.6)
+    path.arcTo(QRectF(9.2, 8.6, 10.4, 10.4), 90, -180)
+    path.lineTo(10.8, 19.0)
+    painter.drawPath(path)
     painter.drawPolyline(QPolygonF([
-        QPointF(4.0, 8.0), QPointF(4.0, 13.6), QPointF(9.4, 13.6)]))
+        QPointF(8.8, 13.0), QPointF(4.2, 8.6), QPointF(8.8, 4.2)]))
 
 
 def _draw_redo(painter, color):
-    _stroke(painter, color)
-    painter.drawArc(QRectF(5.0, 5.0, 15.0, 14.0), -100 * 16, 250 * 16)
-    painter.drawPolyline(QPolygonF([
-        QPointF(20.0, 8.0), QPointF(20.0, 13.6), QPointF(14.6, 13.6)]))
+    """重做：撤销图标的水平镜像（箭尖朝右）"""
+    painter.save()
+    painter.translate(24.0, 0.0)
+    painter.scale(-1.0, 1.0)
+    _draw_undo(painter, color)
+    painter.restore()
 
 
 def _draw_trash(painter, color):
