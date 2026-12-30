@@ -14,6 +14,7 @@
 静默失联（只能重启程序）。
 """
 
+import inspect
 import logging
 import threading
 import time
@@ -28,6 +29,14 @@ from .qt_dispatcher import qt_dispatcher
 from . import telemetry
 
 logger = logging.getLogger('screenshot-translation')
+
+# 模块加载时记录真实 listener 类与 add_hotkey 是否支持 suppress（便于测试桩兼容）
+_ORIGINAL_LISTENER_CLS = type(getattr(keyboard, '_listener', None))
+try:
+    _ADD_HOTKEY_HAS_SUPPRESS = (
+        'suppress' in inspect.signature(keyboard.add_hotkey).parameters)
+except (TypeError, ValueError):
+    _ADD_HOTKEY_HAS_SUPPRESS = True
 
 # 探测组合可用性用的临时热键 ID 池（避开正式注册的 0x0001~0x0006）
 _probe_id_lock = threading.Lock()
@@ -125,13 +134,16 @@ class HotkeyManager:
             # 无论注册结果如何都进入运行态：看门狗与清理依赖这个标志
             self.is_running = True
 
-            if registered:
+            if self.hotkey:
+                # 即使本次原生与钩子双双失败也要启看门狗：占用方退出后自动恢复，
+                # 否则只能重启程序才能找回快捷键
                 self._start_watchdog()
+            if registered:
                 logger.info(f"全局快捷键初始化完成: {self.hotkey}"
                             f"（后端: {self._backend}）")
             else:
                 logger.warning(f"全局快捷键注册失败: {self.hotkey}，"
-                               f"请在设置中更换快捷键")
+                               f"看门狗将持续重试")
             return registered
 
         except Exception as e:
@@ -251,10 +263,20 @@ class HotkeyManager:
             self._backend = None
             return False
         try:
+            # 兼容模式也要拦截按键透传：否则组合键同时发给占用它的软件与本程序，
+            # 两边一起弹遮罩。suppress=True 与原生 RegisterHotKey 行为一致。
+            kwargs = {'args': []}
+            try:
+                has_suppress = 'suppress' in inspect.signature(
+                    keyboard.add_hotkey).parameters
+            except (TypeError, ValueError):
+                has_suppress = _ADD_HOTKEY_HAS_SUPPRESS
+            if has_suppress:
+                kwargs['suppress'] = True
             self._hotkey_handle = keyboard.add_hotkey(
                 self.hotkey,
                 self._on_hotkey_pressed,
-                args=[]
+                **kwargs
             )
             self._backend = 'keyboard'
             # 看门狗重建成功要把旧失败原因清掉，否则状态行一直显示过期错误
@@ -354,8 +376,8 @@ class HotkeyManager:
     # ---- 看门狗：钩子后端的自愈 ----
 
     def _start_watchdog(self):
-        """启动看门狗线程（只有键盘钩子后端需要）"""
-        if self._backend != 'keyboard':
+        """启动看门狗线程（键盘钩子后端或尚未注册成功时需要）"""
+        if self._backend == 'native' or not self.hotkey:
             return
         if self._watchdog is not None and self._watchdog.is_alive():
             return
@@ -383,7 +405,16 @@ class HotkeyManager:
         注册表里已经没有本快捷键（收不到按键且不报错）、以及“还在用钩子”
         本身（钩子会被系统静默摘掉，见 _try_native_upgrade）。
         """
-        if self._backend != 'keyboard' or not self.hotkey or not self.is_running:
+        if self._backend == 'native' or not self.hotkey or not self.is_running:
+            return
+        if self._backend is None:
+            # 启动时原生与钩子双双失败：原生 RegisterHotKey 必须在泵 Qt 消息的主
+            # 线程调用，投递回主线程重试整条注册链
+            if threading.current_thread() is not threading.main_thread():
+                qt_dispatcher.dispatch_to_main_thread(
+                    self._watchdog_recover_failed)
+            else:
+                self._watchdog_recover_failed()
             return
         if not self._keyboard_listener_alive():
             logger.warning("键盘钩子监听线程已退出，重建监听器并重新注册快捷键")
@@ -396,6 +427,17 @@ class HotkeyManager:
         # 收不到键。原生注册失败往往只是被别的程序临时占着，所以每次检查都顺手
         # 再试一次，一旦对方松手就切回可靠的系统投递路径。
         self._try_native_upgrade()
+
+    def _watchdog_recover_failed(self):
+        """供主线程执行的双失败恢复：重走原生→钩子注册链"""
+        if self._backend is not None or not self.is_running or not self.hotkey:
+            return
+        try:
+            if self._register_hotkey():
+                logger.info(f"快捷键 {self.hotkey} 已由看门狗恢复注册（后端: {self._backend}）")
+                self._start_watchdog()
+        except Exception as e:
+            logger.debug(f"看门狗重试注册失败: {e}")
 
     def _try_native_upgrade(self):
         """
@@ -464,7 +506,37 @@ class HotkeyManager:
         会一直留在表里，新监听器也跟着永远匹配不上快捷键组合。
         """
         try:
-            listener_cls = type(getattr(keyboard, '_listener', None))
+            old_listener = getattr(keyboard, '_listener', None)
+            listener_cls = type(old_listener) if old_listener is not None \
+                else _ORIGINAL_LISTENER_CLS
+            container_attrs = ('nonblocking_hotkeys', 'blocking_hotkeys',
+                               'filtered_modifiers', 'blocking_hooks')
+
+            if listener_cls is not None and old_listener is not None and all(
+                    hasattr(old_listener, name) for name in container_attrs):
+                # 真实 keyboard 库把 handler 存在 listener 实例的容器字典里，
+                # remove_ 闭包也持有这些字典引用。把同一批容器对象挂到新
+                # listener 上：6 条热键全部保留、remove_hotkey 依然能精确摘除，
+                # 不清 _hotkeys、只清卡住的按键状态表。
+                new_listener = listener_cls()
+                for name in container_attrs:
+                    if hasattr(new_listener, name):
+                        setattr(new_listener, name, getattr(old_listener, name))
+                try:
+                    old_listener.listening = False
+                except Exception:
+                    pass
+                keyboard._listener = new_listener
+                self._clear_keyboard_state()
+                new_listener.start_if_necessary()
+                logger.info(f"键盘钩子监听线程已重建，全部已注册热键原样保留: {self.hotkey}")
+                if self._hotkey_handle is None and self.hotkey:
+                    self._register_keyboard()
+                return
+
+            # 非标准 listener 结构（如测试替身）下的保守回退
+            if listener_cls is None:
+                raise RuntimeError("keyboard 监听器类型未知，无法重建")
             keyboard._listener = listener_cls()
             self._clear_keyboard_state()
 

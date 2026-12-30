@@ -83,6 +83,29 @@ def _flatten_for_jpg(pixmap):
     return out
 
 
+def _unique_file_path(directory, name):
+    """同名文件已存在时追加 _1/_2 序号，避免同一秒两次快速保存静默互相覆盖"""
+    candidate = os.path.join(directory, name)
+    if not os.path.exists(candidate):
+        return candidate
+    stem, ext = os.path.splitext(name)
+    for index in range(1, 10000):
+        candidate = os.path.join(directory, f'{stem}_{index}{ext}')
+        if not os.path.exists(candidate):
+            return candidate
+    return os.path.join(directory, f'{stem}_{os.getpid()}{ext}')
+
+
+def _supported_codecs():
+    """Qt 实际可用的图片写入格式（小写，如 'png', 'jpg', 'webp'）"""
+    try:
+        from PyQt5.QtGui import QImageWriter
+        return {bytes(f).decode('ascii').lower()
+                for f in QImageWriter.supportedImageFormats()}
+    except Exception:
+        return {'png', 'jpeg', 'jpg'}
+
+
 def save_pixmap(pixmap, *, fmt='png', quality=_QUALITY_DEFAULT,
                 directory=None, template=None, quick=False,
                 parent=None, title='保存截图'):
@@ -109,17 +132,27 @@ def save_pixmap(pixmap, *, fmt='png', quality=_QUALITY_DEFAULT,
         fmt = 'jpg'
     if fmt not in FORMATS:
         fmt = 'png'
+    codecs = _supported_codecs()
+    if fmt == 'webp' and 'webp' not in codecs:
+        logger.info("当前运行环境不支持 WebP 编码，直接使用 PNG")
+        fmt = 'png'
     quality = max(1, min(100, int(quality or _QUALITY_DEFAULT)))
     directory = directory or default_directory()
     try:
         os.makedirs(directory, exist_ok=True)
     except Exception as e:
-        logger.warning(f"截图目录不可用 {directory}: {e}，退回主目录")
-        directory = os.path.expanduser('~')
+        logger.warning(f"截图目录不可用 {directory}: {e}，退回图片目录")
+        directory = default_directory()
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except Exception:
+            directory = os.path.expanduser('~')
 
     name = build_filename(template, fmt)
     default_path = os.path.join(directory, name)
     path = default_path
+    if quick:
+        path = _unique_file_path(directory, name)
     if not quick:
         path, _selected = QFileDialog.getSaveFileName(
             parent, title, default_path, _FILTERS.get(fmt, _FILTERS['png']))
@@ -136,6 +169,9 @@ def save_pixmap(pixmap, *, fmt='png', quality=_QUALITY_DEFAULT,
             path = os.path.splitext(path)[0] + f'.{fmt}'
 
     target = pixmap
+    if fmt == 'jpg' and 'jpeg' not in codecs and 'jpg' not in codecs:
+        fmt = 'png'
+        path = os.path.splitext(path)[0] + '.png'
     if fmt == 'jpg':
         target = _flatten_for_jpg(pixmap)
     codec = {'png': 'PNG', 'jpg': 'JPEG', 'webp': 'WEBP'}[fmt]

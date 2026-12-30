@@ -465,10 +465,19 @@ def test_test_translation_button_does_not_write_config(win, qapp, main_app, monk
     assert submitted, "测试按钮应提交一次真实请求任务"
     assert not os.path.exists(config_file), \
         f"点测试就写配置文件: {config_file}"
-    # 内存里必须已经生效，否则线程里的 provider 读不到刚填的密钥
+    # 未保存的表单值只应存在于传给任务的隔离快照里，绝不能留在实时
+    # ConfigManager 内存中（否则后续任意无关 setter 都会把它连带落盘）
+    snapshot_cm = submitted[0][3]
+    assert snapshot_cm.get_baidu_api_info() == ('1234567890', 'abcdef-secret'), \
+        "未保存的表单值应在测试快照中生效"
     cm = win.config_manager
-    assert cm.get_baidu_api_info() == ('1234567890', 'abcdef-secret'), \
-        "未保存的表单值应在内存中生效"
+    assert cm.get_baidu_api_info() != ('1234567890', 'abcdef-secret'), \
+        "测试翻译污染了实时内存配置"
+    # 模拟后台检查更新写入「已通知版本号」：不能把测试密钥连带写进 config.ini
+    cm.set_last_notified_version('9.9.9')
+    assert os.path.exists(config_file)
+    assert 'abcdef-secret' not in open(config_file, encoding='utf-8').read(), \
+        "无关落盘把测试表单里的密钥写进了 config.ini"
 
 
 def test_failed_config_window_construction_is_not_cached(main_app, qapp, monkeypatch):

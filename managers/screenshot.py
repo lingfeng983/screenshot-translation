@@ -8,6 +8,7 @@
 
 from concurrent import futures
 
+import sys
 import threading
 import time
 
@@ -89,13 +90,103 @@ class _RequestToken:
 _ScrollCaptureBanner = ScrollCaptureBanner
 
 
+def exterior_rects(container, inner):
+    """
+    计算 container 中除 inner 外的 4 块互补外接矩形（上/下/左/右，互不重叠）
+
+    用于把选区外的冻结底图与暗角只画在选区外区域，避免每帧整屏铺两遍再重画选区。
+    返回的矩形均为非空 QRect，坐标与 container/inner 同一坐标系。
+    """
+    outer = QRect(container)
+    hole = QRect(inner).intersected(outer)
+    if hole.isEmpty():
+        return [outer]
+    x1, y1, x2, y2 = outer.left(), outer.top(), outer.right(), outer.bottom()
+    hx1, hy1, hx2, hy2 = hole.left(), hole.top(), hole.right(), hole.bottom()
+    candidates = (
+        QRect(x1, y1, x2 - x1 + 1, hy1 - y1),               # 上：通宽
+        QRect(x1, hy2 + 1, x2 - x1 + 1, y2 - (hy2 + 1) + 1), # 下：通宽
+        QRect(x1, hy1, hx1 - x1, hy2 - hy1 + 1),            # 左：与 hole 等高
+        QRect(hx2 + 1, hy1, x2 - (hx2 + 1) + 1, hy2 - hy1 + 1),  # 右：与 hole 等高
+    )
+    return [r for r in candidates if r.width() > 0 and r.height() > 0]
+
+
+def _is_mixed_dpr():
+    """各显示器 devicePixelRatio 是否不一致（混合 DPI 环境）"""
+    try:
+        scales = {round(float(s.devicePixelRatio() or 1.0), 3)
+                  for s in QApplication.screens()}
+        return len(scales) > 1
+    except Exception:
+        return False
+
+
+def _virtual_screen_metrics():
+    """Win32 虚拟桌面 (x, y, w, h)（物理像素），失败返回 (0, 0, 0, 0)"""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        return (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77),
+                user32.GetSystemMetrics(78), user32.GetSystemMetrics(79))
+    except Exception:
+        return (0, 0, 0, 0)
+
+
+def _win32_physical_monitors():
+    """
+    用 EnumDisplayMonitors + GetMonitorInfoW 取各显示器物理像素矩形与可用工作区
+
+    返回 [{'name': 设备名, 'rect': (l,t,r,b), 'work': (wl,wt,wr,wb)}, ...]，
+    坐标与 ClientToScreen / GetWindowRect 处于同一物理屏幕坐标系；失败返回 []。
+    """
+    if sys.platform != 'win32':
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MONITORINFOEXW(ctypes.Structure):
+            _fields_ = [
+                ('cbSize', wintypes.DWORD), ('rcMonitor', wintypes.RECT),
+                ('rcWork', wintypes.RECT), ('dwFlags', wintypes.DWORD),
+                ('szDevice', wintypes.WCHAR * 32),
+            ]
+
+        user32 = ctypes.windll.user32
+        rect_type = ctypes.CFUNCTYPE(
+            ctypes.c_int, wintypes.HMONITOR, wintypes.HDC,
+            ctypes.c_void_p, wintypes.LPARAM)
+        monitors = []
+
+        def _callback(hmon, _hdc, _lprc, _lparam):
+            mi = MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(mi)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                r, w = mi.rcMonitor, mi.rcWork
+                monitors.append({
+                    'name': str(mi.szDevice),
+                    'rect': (r.left, r.top, r.right, r.bottom),
+                    'work': (w.left, w.top, w.right, w.bottom),
+                })
+            return 1
+
+        cb = rect_type(_callback)  # 持有引用直到 EnumDisplayMonitors 返回
+        user32.EnumDisplayMonitors(None, None, cb, 0)
+        return monitors
+    except Exception as e:
+        logger.debug(f"枚举物理显示器失败: {e}")
+        return []
+
+
 def desktop_bounds():
     """
     取遮罩要覆盖的桌面范围与抓拍方式
 
     有副屏时覆盖整个虚拟桌面（副屏在主屏左侧/上方时坐标可以为负），让整块桌面
-    一起被冻结。只有在各屏像素倍率一致时才整体覆盖：倍率不一致时单一缩放系数
-    无法把逻辑坐标换算成抓拍图里的像素，此时退回主屏（原行为）。
+    一起被冻结。各屏像素倍率一致时直接返回 Qt 逻辑并集；倍率不一致（混合 DPI）
+    时同样覆盖全部显示器（返回逻辑并集作为初始几何），由遮罩在创建原生句柄后
+    按物理像素虚拟屏做 Win32 位置校准与线性坐标映射（见 _calibrate_mixed_dpr）。
 
     Returns:
         tuple[QRect, bool] 或 None: (覆盖矩形（逻辑坐标）, 抓拍是否需要 all_screens)；
@@ -108,8 +199,12 @@ def desktop_bounds():
         primary_geo = QRect((QApplication.primaryScreen() or screens[0]).geometry())
         scales = {round(float(s.devicePixelRatio() or 1.0), 3) for s in screens}
         if len(scales) > 1:
-            logger.info(f"各显示器像素倍率不一致 {sorted(scales)}，遮罩只覆盖主屏")
-            return primary_geo, False
+            union = QRect(primary_geo)
+            for screen in screens:
+                union = union.united(screen.geometry())
+            logger.info(f"各显示器像素倍率不一致 {sorted(scales)}，"
+                        f"按物理虚拟屏覆盖全部 {len(screens)} 块显示器并做坐标校准")
+            return union, True
         union = QRect(primary_geo)
         for screen in screens:
             union = union.united(screen.geometry())
@@ -287,6 +382,28 @@ class ScreenshotManager:
                     self._scroll_finish.set()
                     return
                 if self._widget_is_live(self._screenshot_widget):
+                    widget = self._screenshot_widget
+                    opened_ts = getattr(widget, '_opened_ts', None)
+                    if opened_ts is not None:
+                        try:
+                            elapsed = time.monotonic() - float(opened_ts)
+                        except (TypeError, ValueError):
+                            elapsed = 1.0
+                        if elapsed < 0.35:
+                            # 双击托盘图标 / 连按热键的第二击会走 start_screenshot
+                            # 到这里（toggle 取消），此时第一击的遮罩才刚弹出来。
+                            # 用户不可能在刚看清遮罩前就想取消，忽略这次重复触发。
+                            # Esc、右键取消、关闭按钮与已有选区的取消都直接走
+                            # widget 自身的 screenshot_canceled / _cancel_screenshot
+                            # 信号链（_release_screenshot_widget），不经过本分支，
+                            # 所以明确取消操作绝不会被这里拦住。
+                            logger.info("忽略遮罩刚弹出 %.3fs 内的重复截图触发", elapsed)
+                            try:
+                                widget.activateWindow()
+                                widget.raise_()
+                            except RuntimeError:
+                                pass
+                            return
                     logger.info("截图遮罩已显示，本次热键作为取消处理")
                     self._release_screenshot_widget()
                     return
@@ -533,10 +650,17 @@ class ScreenshotManager:
         progress = ScrollProgress(image.height)
         self._scroll_finish = finish_event
         self._scroll_cancel = cancel_event
-        if thread_pool_manager.submit(
-                self._run_scroll, widget, context, image, request_id,
-                options, finish_event, cancel_event, progress) is None:
-            logger.warning("滚动截图任务提交失败")
+        # 长截图轮询可持续数分钟：若占着全局 4 线程业务池的一个 worker，
+        # 用户点翻译/OCR 可用 worker 就少一个。改用专用 daemon 线程运行。
+        try:
+            thread = threading.Thread(
+                target=self._run_scroll,
+                args=(widget, context, image, request_id, options,
+                      finish_event, cancel_event, progress),
+                name='long-scroll-capture', daemon=True)
+            thread.start()
+        except Exception:
+            logger.exception("滚动截图专用线程启动失败")
             self._scroll_finish = None
             self._scroll_cancel = None
             widget.on_scroll_finished(None)
@@ -556,7 +680,7 @@ class ScreenshotManager:
         try:
             qt_dispatcher.dispatch_to_main_thread(
                 self._apply_scroll_result, widget, long_image, request_id,
-                cancel_event)
+                cancel_event, False, progress)
         except Exception:
             logger.exception("滚动截图结果回投失败")
             # 回投不出去时 _apply_scroll_result 永远不会跑：令牌必须当场作废
@@ -575,7 +699,7 @@ class ScreenshotManager:
                 logger.exception("滚动截图恢复调度再次失败")
 
     def _apply_scroll_result(self, widget, long_image, request_id, cancel_event,
-                             force=False):
+                             force=False, progress=None):
         # 先校验归属：迟到的旧结果不能把新一轮滚动的令牌清掉。
         # 只比 widget 不够——同一个遮罩上先取消再开一轮长截图时，widget 仍是
         # 同一个，旧结果到达就会把新轮的 finish/cancel 令牌清空，此后「完成」
@@ -591,6 +715,10 @@ class ScreenshotManager:
         self._scroll_cancel = None
         try:
             if request_id == widget.current_request_id():
+                # 通过属性传递「是否因上限提前截断」，保持 on_scroll_finished
+                # 既有 (image, canceled=False) 签名兼容外部调用与测试桩
+                widget._scroll_truncated = bool(
+                    getattr(progress, 'truncated', False))
                 widget.on_scroll_finished(long_image,
                                           canceled=cancel_event.is_set())
         except RuntimeError:
@@ -1014,6 +1142,12 @@ class ScreenshotManager:
         workers = min(len(blocks), self._BLOCK_TRANSLATE_WORKERS)
         if workers <= 1:
             return [translate(block) for block in blocks]
+        # 优先走 TranslationManager 的常驻逐块池：worker 固定复用，其 thread-local
+        # Session 数量有上限且 keep-alive 生效；每次自建临时池会让短命线程的
+        # Session 不断堆积在 TranslationManager._sessions 里直到进程退出。
+        map_pool = getattr(self.translation_manager, 'map_in_block_pool', None)
+        if callable(map_pool):
+            return map_pool(translate, blocks, workers)
         with futures.ThreadPoolExecutor(max_workers=workers) as pool:
             return list(pool.map(translate, blocks))
 
@@ -1058,7 +1192,7 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
     scroll_requested = pyqtSignal(object, object)
 
     def __init__(self, config_manager=None, capture_only=False, preset=None,
-                 telemetry_session=None):
+                 telemetry_session=None, grab_desktop=True):
         """
         初始化截图窗口
 
@@ -1069,6 +1203,7 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             preset: 预设选区（见 ScreenshotManager.start_capture）
             telemetry_session: 本次遮罩的埋点会话（telemetry.Session）；
                 不传时用一个只计时不落盘的空会话，接口保持一致
+            grab_desktop: False 时跳过真实桌面抓拍（供离屏渲染测试注入合成底图）
         """
         super().__init__()
         self.capture_only = bool(capture_only)
@@ -1096,6 +1231,10 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
         # 轻量状态提示（OCR/滚动截图结果）
         self._capture_toast = ''
         self._toast_timer = None
+        # 防双击/连按热键把刚弹出的遮罩误关：记录遮罩建立时间，初始短暂窗口内
+        # 的微选区不触发取消；滚轮切模式做节流避免触控板一次拨动连跳多档
+        self._opened_ts = time.monotonic()
+        self._last_wheel_mode_ts = 0.0
         # 角标（选区四角标记 / 结果态手柄）的悬停放大动画
         self._hover_mark = None
         self._hover_mark_progress = 0.0
@@ -1144,6 +1283,14 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
         self.screen_height = 0
         self._grab_scale = 1.0
         self._grab_scale_y = 1.0
+        # 混合 DPI 校准产物：局部逻辑 (0,0) 的物理屏幕坐标、物理/逻辑倍率、
+        # 以及局部逻辑 → 抓拍图像素的仿射映射 (ox, oy, kx, ky)
+        self._mixed_dpr = False
+        self._local_to_img = None
+        self._local_phys_origin = None
+        self._local_phys_scale = None
+        self._phys_monitors_cache = []
+        self._mixed_calibrated_shown = False
         self._desktop_rect = QRect(0, 0, 0, 0)
         self._screen_rects = []
         self._cover_all_screens = False
@@ -1196,8 +1343,8 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             # 虚拟桌面原点（all_screens=True 时原点是 SM_XVIRTUALSCREEN，副屏在
             # 主屏左侧时是负数），bbox=(0,0,宽,高) 会裁到主屏内容再补黑边。
             # all_screens=True 不传 bbox 得到的就是整张虚拟桌面，与覆盖范围一致。
-            self.full_screen = ImageGrab.grab(
-                all_screens=self._cover_all_screens)
+            self.full_screen = (ImageGrab.grab(all_screens=self._cover_all_screens)
+                                if grab_desktop else None)
             # 高分屏下 ImageGrab 拿到的是物理像素，记下横纵倍率供裁剪换算
             if self.full_screen and self.screen_width:
                 self._grab_scale = self.full_screen.width / self.screen_width
@@ -1210,6 +1357,9 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
                                    f"{scale_y:.3f}），截图坐标可能偏移："
                                    f"图 {self.full_screen.size}，"
                                    f"桌面 {self.screen_width}x{self.screen_height}")
+            if self._mixed_dpr and self.full_screen is not None:
+                # 混合 DPI 初次校准（showEvent 里显示后再复核一次）
+                self._calibrate_mixed_dpr()
             # 冻结整屏：遮罩显示期间一直画这张抓拍图。透明窗口若靠“挖空选区”
             # 露出实时桌面，选区里自刷新的内容（视频、时钟、进度条）会继续动，
             # 用户框到的画面与最终识别到的画面也可能不是同一帧。
@@ -1325,6 +1475,10 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             bounds = desktop_bounds()
             if bounds is not None:
                 self._desktop_rect, self._cover_all_screens = bounds
+            self._mixed_dpr = _is_mixed_dpr()
+            if self._mixed_dpr:
+                self._cover_all_screens = True
+                self._phys_monitors_cache = _win32_physical_monitors()
             self._screen_rects = [
                 QRect(s.geometry()).translated(-self._desktop_rect.x(),
                                                 -self._desktop_rect.y())
@@ -1414,33 +1568,45 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
         """遮罩一帧的实际绘制内容（异常由 paintEvent 兜住）"""
         painter.setRenderHint(QPainter.Antialiasing, True)
 
-        # 底层先铺冻结的整屏抓拍：遮罩必须是一张静止画面，否则背后自刷新的内容
-        # 会在选区里继续动（“界面没锁住”）。
-        self._draw_frozen_screen(painter)
-
         # 柔和暗角（未选择时也铺一层，提示处于截图模式）
         dim_color = QColor(0, 0, 0, self._dim_opacity)
-        painter.fillRect(self.rect(), dim_color)
+
+        result_state = (self._loading or self._error or self._result is not None) \
+            and not self.is_selecting
+        selecting_state = self.is_selecting and not result_state
+        rect = None
+        if selecting_state:
+            # 磁吸：拖拽中实时计算吸附结果（显示/裁剪用吸附后矩形）
+            snapped, guides = self._snap_rect(self._get_rect())
+            self._active_snap_lines = guides if guides else None
+            rect = snapped
+
+        bright = self._result_rect if result_state else rect
+        if bright is not None and not bright.isEmpty() \
+                and self._frozen_pixmap is not None:
+            # 有明确亮出区域时：只画选区外的 4 块底图+暗角，选区内部不再提前铺一遍
+            # （结果态由 _draw_result 的不透明底图覆盖，框选态下面单画一次选区）。
+            # 相比「整屏亮图 + 整屏暗角 + 再重画选区」每次移动少处理一遍全屏像素。
+            self._draw_dimmed_exterior(painter, bright, dim_color)
+        else:
+            # 未框选时底层先铺冻结的整屏抓拍：遮罩必须是一张静止画面，否则背后
+            # 自刷新的内容会继续动（“界面没锁住”）。
+            self._draw_frozen_screen(painter)
+            painter.fillRect(self.rect(), dim_color)
 
         # 框选拖拽中画选区（此时还没有结果可展示）
-        if (self._loading or self._error or self._result is not None) \
-                and not self.is_selecting:
+        if result_state:
             self._draw_result(painter)
             return
 
         if not self.is_selecting:
             self._draw_hint(painter)
-            if self.capture_only and not self._capture_edit:
+            if not self._capture_edit:
+                # 翻译模式同样支持窗口悬停高亮与单击选窗（OCR 高频用法）
                 self._draw_window_hover(painter)
+            if self.capture_only and not self._capture_edit:
                 self._draw_capture_magnifier(painter)
             return
-
-        rect = self._get_rect()
-
-        # 磁吸：拖拽中实时计算吸附结果（原始选区仅用于计算，显示/裁剪用吸附后矩形）
-        snapped, guides = self._snap_rect(rect)
-        self._active_snap_lines = guides if guides else None
-        rect = snapped
 
         # 1) 亮出选区：从同一张冻结图里按选区重绘（100%亮度，无窗口级压暗）。
         #    这里不能再用 CompositionMode_Clear 挖空——挖空露出的是实时桌面，
@@ -1477,6 +1643,9 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
         """把冻结的整屏抓拍铺满遮罩（抓拍缺失时留空，退回透出实时桌面）"""
         if self._frozen_pixmap is None:
             return
+        if getattr(self, '_local_to_img', None) is not None:
+            self._draw_frozen_region(painter, self.rect())
+            return
         if abs(self._grab_scale_y - self._grab_scale) < 0.001:
             # 位图带 devicePixelRatio，按逻辑坐标 1:1 贴回，不做重采样
             painter.drawPixmap(0, 0, self._frozen_pixmap)
@@ -1484,9 +1653,18 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             # 横纵倍率不一致时 1:1 贴回会超出（或不足）遮罩高度，按遮罩缩放
             painter.drawPixmap(self.rect(), self._frozen_pixmap)
 
+    def _draw_dimmed_exterior(self, painter, bright_rect, dim_color):
+        """只把选区外的四块区域铺上冻结底图并压暗（像素互不重叠、不留缝）"""
+        for part in exterior_rects(self.rect(), bright_rect):
+            self._draw_frozen_region(painter, part)
+            painter.fillRect(part, dim_color)
+
     def _draw_frozen_region(self, painter, rect):
         """
         按选区裁剪重绘冻结图：选区保持原屏亮度，且与暗角是同一帧静止画面
+
+        直接把目标矩形对应的源图像区域（sourceRect）交给 drawPixmap，不再把整张
+        位图传进去靠 setClipRect 裁剪，软件光栅下只处理选区大小的像素。
 
         Args:
             painter (QPainter): 当前绘制器
@@ -1499,14 +1677,20 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             painter.fillRect(rect, Qt.transparent)
             painter.restore()
             return
-        painter.save()
-        painter.setClipRect(rect)
-        if abs(self._grab_scale_y - self._grab_scale) < 0.001:
-            painter.drawPixmap(0, 0, self._frozen_pixmap)
+        pm = self._frozen_pixmap
+        # drawPixmap(target, pm, source) 的 source 以位图物理像素为单位（已实测）
+        kx = pm.width() / max(1, self.width())
+        ky = pm.height() / max(1, self.height())
+        mapping = getattr(self, '_local_to_img', None)
+        if mapping is not None:
+            # 混合 DPI 校准后的局部坐标 → 物理虚拟屏图像像素线性映射
+            ox, oy, mx, my = mapping
+            source = QRectF(rect.left() * mx + ox, rect.top() * my + oy,
+                            rect.width() * mx, rect.height() * my)
         else:
-            # 横纵倍率不等时 1:1 贴图会让选区内容与暗角错位，按遮罩整幅贴回
-            painter.drawPixmap(self.rect(), self._frozen_pixmap)
-        painter.restore()
+            source = QRectF(rect.left() * kx, rect.top() * ky,
+                            rect.width() * kx, rect.height() * ky)
+        painter.drawPixmap(QRectF(rect), pm, source)
 
     def _draw_hint(self, painter):
         """未开始选择时的操作提示条（顶部居中）"""
@@ -1662,6 +1846,23 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
         self._hover_edges = frozenset()
         self._start_mark_anim()
 
+    def showEvent(self, event):
+        """窗口真正显示时刷新初始防误触起点并确保拿到键盘焦点"""
+        super().showEvent(event)
+        if not getattr(self, '_shown_once', False):
+            self._shown_once = True
+            self._opened_ts = time.monotonic()
+        if self._mixed_dpr and not self._mixed_calibrated_shown:
+            self._mixed_calibrated_shown = True
+            self._calibrate_mixed_dpr()
+        if not getattr(self, '_dpi_notice_shown', False):
+            self._dpi_notice_shown = True
+            if self._mixed_dpr and not self._local_to_img:
+                self._show_capture_toast(
+                    '混合缩放多屏坐标校准失败，跨屏选区坐标可能偏差',
+                    duration_ms=3500)
+        self.setFocus()
+
     def leaveEvent(self, event):
         """鼠标移出遮罩：边线/手柄的悬浮高亮要收掉，不能留一条亮着的边"""
         self._clear_hover()
@@ -1708,6 +1909,125 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             else:
                 painter.drawLine(0, pos, self.screen_width, pos)
 
+    def _calibrate_mixed_dpr(self):
+        """
+        混合 DPI 下把遮罩窗口按物理像素铺满虚拟桌面，并建立局部逻辑 ↔ 物理像素映射
+
+        Qt 逻辑全局坐标在不同 DPR 屏幕之间由各自倍率折算，单一 _grab_scale 无法
+        换算到整幅物理抓拍图；但一个 HWND 客户区到屏幕物理坐标的映射是线性的：
+        - ClientToScreen(0,0) 给出局部逻辑 (0,0) 对应的屏幕物理坐标；
+        - GetClientRect 物理宽 / widget.width() 给出 Qt 实际采用的横纵缩放因子；
+        - SetWindowPos 直接按物理像素把窗口精确摆到虚拟屏矩形（同步触发 Qt 的
+          WM_MOVE/WM_SIZE 更新 width/height），随后重测一次消除舍入误差。
+        返回是否校准成功。
+        """
+        if sys.platform != 'win32':
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class POINT(ctypes.Structure):
+                _fields_ = [('x', wintypes.LONG), ('y', wintypes.LONG)]
+
+            class RECT(ctypes.Structure):
+                _fields_ = [('left', wintypes.LONG), ('top', wintypes.LONG),
+                            ('right', wintypes.LONG), ('bottom', wintypes.LONG)]
+
+            user32 = ctypes.windll.user32
+            hwnd = int(self.winId())
+            if not hwnd:
+                return False
+
+            def measure():
+                rc = RECT()
+                user32.GetClientRect(hwnd, ctypes.byref(rc))
+                pt = POINT(0, 0)
+                user32.ClientToScreen(hwnd, ctypes.byref(pt))
+                cw, ch = rc.right - rc.left, rc.bottom - rc.top
+                return (float(pt.x), float(pt.y), cw, ch,
+                        (cw / max(1, self.width())) if cw > 0 else 1.0,
+                        (ch / max(1, self.height())) if ch > 0 else 1.0)
+
+            vx, vy, vw, vh = _virtual_screen_metrics()
+            if vw <= 0 or vh <= 0:
+                mons0 = self._phys_monitors_cache or _win32_physical_monitors()
+                if mons0:
+                    vx = min(m['rect'][0] for m in mons0)
+                    vy = min(m['rect'][1] for m in mons0)
+                    vw = max(m['rect'][2] for m in mons0) - vx
+                    vh = max(m['rect'][3] for m in mons0) - vy
+            if vw > 0 and vh > 0:
+                user32.SetWindowPos(
+                    wintypes.HWND(hwnd), None, int(vx), int(vy), int(vw), int(vh),
+                    0x0004 | 0x0010 | 0x0200)  # NOZORDER|NOACTIVATE|NOOWNERZORDER
+
+            cx0, cy0, _cw, _ch, sx, sy = measure()
+            self._local_phys_origin = (cx0, cy0)
+            self._local_phys_scale = (sx, sy)
+            self._desktop_rect = QRect(self.geometry())
+            self.screen_width = self.width()
+            self.screen_height = self.height()
+
+            img_w = (self.full_screen.width if self.full_screen is not None
+                     else int(round(vw)))
+            img_h = (self.full_screen.height if self.full_screen is not None
+                     else int(round(vh)))
+            rx = img_w / max(1, vw) if vw > 0 else 1.0
+            ry = img_h / max(1, vh) if vh > 0 else 1.0
+            ox = (cx0 - vx) * rx
+            oy = (cy0 - vy) * ry
+            kx, ky = sx * rx, sy * ry
+            self._local_to_img = (ox, oy, kx, ky)
+            self._grab_scale = kx or 1.0
+            self._grab_scale_y = ky or 1.0
+            if self._frozen_pixmap is not None:
+                self._frozen_pixmap.setDevicePixelRatio(self._grab_scale)
+
+            mons = self._phys_monitors_cache or _win32_physical_monitors()
+            self._phys_monitors_cache = mons
+            if mons:
+                local_rects = []
+                for m in mons:
+                    l, t, r, b = m['rect']
+                    local_rects.append(QRect(
+                        int(round((l - cx0) / sx)), int(round((t - cy0) / sy)),
+                        max(1, int(round((r - l) / sx))),
+                        max(1, int(round((b - t) / sy)))))
+                self._screen_rects = local_rects
+            logger.info(f"混合 DPI 校准完成：局部原点物理=({cx0:.1f},{cy0:.1f})，"
+                        f"物理/逻辑倍率=({sx:.4f},{sy:.4f})，虚拟屏=({vx},{vy},{vw}x{vh})")
+            self.update()
+            return True
+        except Exception:
+            logger.exception("混合 DPI 校准失败")
+            return False
+
+    def local_rect_to_image_box(self, rect):
+        """
+        把遮罩局部逻辑矩形换算为 full_screen 图像的物理像素开区间裁剪框 (l, t, r, b)
+        """
+        image_w = self.full_screen.width if self.full_screen is not None else 0
+        image_h = self.full_screen.height if self.full_screen is not None else 0
+        mapping = getattr(self, '_local_to_img', None)
+        if mapping is not None:
+            ox, oy, mx, my = mapping
+            l, t = rect.left() * mx + ox, rect.top() * my + oy
+            r = (rect.left() + rect.width()) * mx + ox
+            b = (rect.top() + rect.height()) * my + oy
+        else:
+            scale_x = self._grab_scale
+            scale_y = self._grab_scale_y
+            l, t = rect.left() * scale_x, rect.top() * scale_y
+            r = (rect.left() + rect.width()) * scale_x
+            b = (rect.top() + rect.height()) * scale_y
+        return (
+            max(0, min(image_w, int(round(l)))),
+            max(0, min(image_h, int(round(t)))),
+            max(0, min(image_w, int(round(r)))),
+            max(0, min(image_h, int(round(b)))),
+        )
+
     def _window_rects_local(self, rects):
         """
         把 Win32 窗口矩形换算成遮罩局部逻辑坐标
@@ -1716,6 +2036,7 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
         边界与吸附线全是 Qt 的逻辑坐标；混用的话高分屏下吸附线会整体偏掉
         (倍率-1) 倍，右边/下边的窗口边缘还会被 screen_width 判成"超出屏幕"
         而丢弃。先按抓取倍率换算，再减掉遮罩自身的逻辑原点。
+        混合 DPI 校准时直接用实测的局部原点物理坐标与物理/逻辑倍率做线性换算。
 
         Args:
             rects (list[tuple[int, int, int, int]]): 物理像素的
@@ -1724,6 +2045,16 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
         Returns:
             list[tuple[int, int, int, int]]: 遮罩局部逻辑坐标矩形
         """
+        origin_phys = getattr(self, '_local_phys_origin', None)
+        scale_phys = getattr(self, '_local_phys_scale', None)
+        if origin_phys is not None and scale_phys is not None:
+            ox, oy = origin_phys
+            sx, sy = scale_phys
+            if sx and sy:
+                return [
+                    (int(round((l - ox) / sx)), int(round((t - oy) / sy)),
+                     int(round((r - ox) / sx)), int(round((b - oy) / sy)))
+                    for l, t, r, b in rects]
         scale_x = self._grab_scale or 1.0
         scale_y = self._grab_scale_y or 1.0
         origin_x, origin_y = self._desktop_rect.x(), self._desktop_rect.y()
@@ -1967,6 +2298,9 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             if ok:
                 logger.info("失败态已复制原文到剪贴板")
                 self._telemetry_count('copy_text')
+            else:
+                QTimer.singleShot(0, lambda: self._show_capture_toast(
+                    '复制失败：剪贴板被占用，请重试'))
 
         clipboard.set_text_later(text, on_done=done)
 
@@ -1980,6 +2314,9 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             if ok:
                 logger.info("失败态已复制选区原图到剪贴板")
                 self._telemetry_count('copy_image')
+            else:
+                QTimer.singleShot(0, lambda: self._show_capture_toast(
+                    '复制失败：剪贴板被占用，请重试'))
 
         clipboard.set_pixmap_later(pixmap, on_done=done)
 
@@ -2088,12 +2425,10 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             self._draw_size_bubble(painter, rect, hint=hint)
             return
         if self._crop_pixmap is not None:
-            if abs(self._scale_y - self._scale) < 0.001:
-                # 横纵倍率一致：按逻辑尺寸 1:1 贴回，不做重采样
-                painter.drawPixmap(rect.topLeft(), self._crop_pixmap)
-            else:
-                # 横纵倍率不一致：贴回会拉变形或高度对不上，按目标矩形缩放
-                painter.drawPixmap(rect, self._crop_pixmap)
+            # 精确贴满选区逻辑矩形：外部暗化已只画到选区外沿，这里必须无缺口覆盖
+            pm = self._crop_pixmap
+            painter.drawPixmap(QRectF(rect), pm,
+                               QRectF(0, 0, pm.width(), pm.height()))
         else:
             # 结果未回投（加载/失败）时亮出选区原图：同一张冻结画面，避免透出实时桌面
             self._draw_frozen_region(painter, rect)
@@ -2141,6 +2476,31 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
         info = self._card_info()
         if info:
             self._draw_card(painter, *info)
+        # 编辑态开启吸管时也给放大镜与色值预览（画在最上层不被卡片压住）
+        if self.capture_only and self._capture_edit \
+                and self._capture_editor is not None \
+                and self._capture_editor.eyedropper_mode:
+            capture_magnifier.draw_magnifier(
+                painter, self._cursor_pos, self.full_screen,
+                self._grab_scale or 1.0, self.rect(),
+                origin=self._physical_screen_origin())
+
+    def _physical_screen_origin(self):
+        """整张抓拍图左上角对应的屏幕物理像素坐标（虚拟屏原点，通常为 0 或负值）"""
+        cached = getattr(self, '_physical_origin_cache', None)
+        if cached is not None:
+            return cached
+        origin = (0, 0)
+        try:
+            import ctypes
+            # SM_XVIRTUALSCREEN=76, SM_YVIRTUALSCREEN=77（物理像素，进程 DPI 感知下）
+            user32 = ctypes.windll.user32
+            if self._cover_all_screens:
+                origin = (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77))
+        except Exception:
+            origin = (0, 0)
+        self._physical_origin_cache = origin
+        return origin
 
     def _draw_border(self, painter, rect, edges=None, progress=None):
         """
@@ -2275,15 +2635,51 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             painter, body, title, footer, width)
         rect = result_render.card_geometry(
             self._card_anchor(anchor), self.rect(), size)
+        rect = self._avoid_toolbar_overlap(rect)
         result_render.paint_card(painter, rect, title, lines, footer)
 
+    def _visible_toolbar_rects(self):
+        """当前所有可见浮层工具条的矩形（结果条/截图编辑条/失败操作条）"""
+        rects = []
+        for bar in (self._toolbar, self._capture_toolbar,
+                    self._failure_toolbar):
+            if bar is not None and not bar.isHidden():
+                rects.append(QRect(bar.geometry()))
+        return rects
+
     def _card_anchor(self, anchor):
-        """卡片避开工具条：把选区下沿延伸到工具条底部（工具条永远盖在卡片之上）"""
+        """卡片避开工具条：把选区下沿延伸到可见工具条底部"""
         rect = QRect(anchor)
-        if self._toolbar is not None and not self._toolbar.isHidden():
-            bottom = self._toolbar.geometry().bottom()
-            if bottom > rect.bottom():
-                rect.setBottom(bottom)
+        for bar_rect in self._visible_toolbar_rects():
+            if bar_rect.bottom() > rect.bottom():
+                rect.setBottom(bar_rect.bottom())
+        return rect
+
+    def _avoid_toolbar_overlap(self, rect):
+        """确保卡片矩形不与任何可见工具条重叠（处理下方越界向上翻转的情形）"""
+        rect = QRect(rect)
+        for bar_rect in self._visible_toolbar_rects():
+            if not rect.intersects(bar_rect):
+                continue
+            gap = result_render.CARD_GAP + 4
+            below_y = bar_rect.bottom() + gap
+            if below_y + rect.height() - 1 <= self.rect().bottom() - 2:
+                rect.moveTop(below_y)
+                continue
+            above_y = bar_rect.top() - gap - rect.height() + 1
+            if above_y >= self.rect().top() + 2:
+                rect.moveTop(above_y)
+                continue
+            # 上下都放不下时挪到工具条右侧/左侧，最后兜底夹回屏幕内
+            right_x = bar_rect.right() + 8
+            if right_x + rect.width() <= self.rect().right() - 2:
+                rect.moveLeft(right_x)
+            else:
+                rect.moveLeft(max(self.rect().left() + 4,
+                                  bar_rect.left() - 8 - rect.width()))
+            rect.moveTop(max(self.rect().top() + 4,
+                             min(rect.top(), self.rect().bottom()
+                                 - rect.height() - 2)))
         return rect
 
     def _draw_loading_spinner(self, painter, anchor):
@@ -2381,17 +2777,23 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
         painter.drawText(bubble, Qt.AlignCenter, text)
 
     def _draw_pill(self, painter, anchor, text):
-        """选区居中的状态胶囊（加载中/提示）"""
+        """状态提示胶囊：贴在选区上/下沿外侧，不遮挡选区正中的内容"""
         font = painter.font()
         font.setPointSize(10)
         painter.setFont(font)
         metrics = painter.fontMetrics()
         tw = metrics.boundingRect(text).width() + 26
         th = metrics.height() + 12
+        area = self._local_screen_area(anchor)
         x = anchor.center().x() - tw // 2
-        y = anchor.center().y() - th // 2
-        x = max(4, min(x, self.screen_width - tw - 4))
-        y = max(4, min(y, self.screen_height - th - 4))
+        y = anchor.top() - th - 8
+        if y < area.top() + 4:
+            y = anchor.bottom() + 8
+        if y + th > area.bottom() - 4:
+            # 上下沿都放不下（例如选区贴满整屏）：退到底部角落，尽量不占中心
+            y = max(area.top() + 4, area.bottom() - th - 8)
+        x = max(area.left() + 4, min(x, area.right() - tw - 4))
+        y = max(area.top() + 4, min(y, max(area.top() + 4, area.bottom() - th - 4)))
         bubble = QRect(x, y, tw, th)
 
         painter.setPen(Qt.NoPen)
@@ -2400,6 +2802,41 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
         painter.setPen(QPen(self._BUBBLE_TEXT))
         painter.drawText(bubble, Qt.AlignCenter, text)
 
+    def _local_screen_area(self, anchor):
+        """anchor 所在显示器的可用区域（遮罩局部逻辑坐标，避开任务栏）"""
+        origin_phys = getattr(self, '_local_phys_origin', None)
+        scale_phys = getattr(self, '_local_phys_scale', None)
+        if origin_phys is not None and scale_phys is not None \
+                and self._phys_monitors_cache:
+            # 混合 DPI：用物理显示器工作区（GetMonitorInfoW rcWork）换算局部坐标
+            ox, oy = origin_phys
+            sx, sy = scale_phys
+            pcx = ox + anchor.center().x() * sx
+            pcy = oy + anchor.center().y() * sy
+            chosen = None
+            for m in self._phys_monitors_cache:
+                l, t, r, b = m['work']
+                if l <= pcx < r and t <= pcy < b:
+                    chosen = m
+                    break
+            if chosen is None:
+                chosen = self._phys_monitors_cache[0]
+            wl, wt, wr, wb = chosen['work']
+            return QRect(
+                int(round((wl - ox) / sx)), int(round((wt - oy) / sy)),
+                max(1, int(round((wr - wl) / sx))),
+                max(1, int(round((wb - wt) / sy))))
+        try:
+            global_point = anchor.center() + self._desktop_rect.topLeft()
+            screen = QApplication.screenAt(global_point)
+            if screen is not None:
+                geo = screen.availableGeometry()
+                origin = self._desktop_rect.topLeft()
+                return geo.translated(-origin.x(), -origin.y())
+        except Exception:
+            pass
+        return QRect(0, 0, self.screen_width, self.screen_height)
+
     # ---- 仅截图编辑态 ----
     # 编辑态编排（标注工具条 / 取字 / 滚动截图 / 输出 / 忙碌态兜底）已拆分到
     # managers/capture_session.py 的 CaptureSessionMixin，方法仍挂在本类上，行为不变。
@@ -2407,7 +2844,8 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
     def _update_window_hover(self, pos):
         """命中包含光标的最小窗口矩形，供单击直接选中整个窗口"""
         self._window_hover_rect = None
-        if not self.capture_only or self._capture_edit:
+        if self._capture_edit or self._result is not None \
+                or self._loading or self._error:
             return
         best = None
         try:
@@ -2435,7 +2873,8 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             return
         capture_magnifier.draw_magnifier(
             painter, self._cursor_pos, self.full_screen,
-            self._grab_scale or 1.0, self.rect())
+            self._grab_scale or 1.0, self.rect(),
+            origin=self._physical_screen_origin())
 
     def _ensure_toolbar(self, payload):
         """结果首次可用时创建工具条，之后复用同一实例"""
@@ -2472,12 +2911,16 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
         height = toolbar.sizeHint().height()
         rect = self._result_rect or self.rect()
 
+        area = self._local_screen_area(rect)
         x = rect.center().x() - width // 2
-        x = max(4, min(x, self.screen_width - width - 4))
+        x = max(area.left() + 4, min(x, max(area.left() + 4,
+                                            area.right() - width - 4)))
         y = rect.bottom() + 8
-        if y + height > self.screen_height - 4:
+        if y + height > area.bottom() - 4:
             y = rect.top() - height - 8
-        toolbar.setGeometry(x, max(4, y), width, height)
+        y = max(area.top() + 4, min(y, max(area.top() + 4,
+                                          area.bottom() - height - 4)))
+        toolbar.setGeometry(x, y, width, height)
         toolbar.show()
         toolbar.raise_()
 
@@ -2499,11 +2942,12 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             self._toolbar.set_mode(mode, emit=False)
         self.update()
 
-    def _cycle_mode(self):
-        """T 键：原文 → 双语 → 译文 循环"""
+    def _cycle_mode(self, direction=1):
+        """T 键/滚轮：原文 → 双语 → 译文 循环（direction<0 反向）"""
         order = result_render.MODES
         index = order.index(self._mode) if self._mode in order else 0
-        self._set_mode(order[(index + 1) % len(order)])
+        step = 1 if direction >= 0 else -1
+        self._set_mode(order[(index + step) % len(order)])
 
     def _result_text(self):
         """
@@ -2554,12 +2998,15 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             return
 
         def done(ok):
-            """确认写入生效才记日志并收起遮罩，失败由 clipboard 模块记警告"""
+            """确认写入生效才记日志并收起遮罩，失败在界面上给出可见提示"""
             if ok:
                 label = '译文' if kind == 'translated' else '原文'
                 logger.info(f"已复制{label}文本到剪贴板")
                 self._telemetry_count('copy_text')
                 QTimer.singleShot(0, self._finish_after_copy)
+            else:
+                QTimer.singleShot(0, lambda: self._show_capture_toast(
+                    '复制失败：剪贴板被占用，请重试'))
 
         clipboard.set_text_later(text, on_done=done)
 
@@ -2575,11 +3022,14 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             return
 
         def done(ok):
-            """确认写入生效才记"已复制"，失败由 clipboard 模块记警告日志"""
+            """确认写入生效才记"已复制"，失败在界面上给出可见提示"""
             if ok:
                 logger.info("已复制翻译结果到剪贴板")
                 self._telemetry_count('copy_text')
                 QTimer.singleShot(0, self._finish_after_copy)
+            else:
+                QTimer.singleShot(0, lambda: self._show_capture_toast(
+                    '复制失败：剪贴板被占用，请重试'))
 
         clipboard.set_text_later(text, on_done=done)
 
@@ -2704,41 +3154,30 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             return
 
         def done(ok):
-            """确认写入生效才记日志并收起遮罩，失败由 clipboard 模块记警告"""
+            """确认写入生效才记日志并收起遮罩，失败在界面上给出可见提示"""
             if ok:
                 label = '译图' if kind == 'translated' else '原图'
                 logger.info(f"已复制{label}到剪贴板")
                 self._telemetry_count('copy_image')
                 QTimer.singleShot(0, self._finish_after_copy)
+            else:
+                QTimer.singleShot(0, lambda: self._show_capture_toast(
+                    '复制失败：剪贴板被占用，请重试'))
 
         clipboard.set_pixmap_later(pixmap, on_done=done)
 
     def _save_pixmap(self, pixmap, prefix='翻译结果', title='保存翻译结果'):
         """
-        把图片存成 PNG
+        保存结果图：统一走 [Capture] 配置（目录/格式/模板/快速保存/保存后动作）
 
         Args:
             pixmap (QPixmap 或 None): 要保存的图片；None 时直接返回
-            prefix (str): 默认文件名前缀
+            prefix: 保留参数兼容旧调用（命名统一用 filename_template 模板）
             title (str): 文件对话框标题
         """
         if pixmap is None:
             return
-        from datetime import datetime
-        from PyQt5.QtWidgets import QFileDialog
-        import os
-
-        default_dir = os.path.expanduser('~')
-        name = datetime.now().strftime(f'{prefix}_%Y%m%d_%H%M%S.png')
-        path, _selected = QFileDialog.getSaveFileName(
-            self, title, os.path.join(default_dir, name),
-            'PNG 图片 (*.png)')
-        if not path:
-            return
-        if pixmap.save(path, 'PNG'):
-            logger.info(f"图片已保存: {path}")
-        else:
-            logger.error(f"图片保存失败: {path}")
+        self._save_capture_pixmap(pixmap, title=title)
 
     def _handle_result_ctrl_key(self, event):
         """结果态下的 Ctrl 组合键"""
@@ -2802,12 +3241,68 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
                     and self._capture_editor is not None \
                     and self._capture_editor.mouse_press(event.pos(), event.button()):
                 return
-            # 右键：结果态退回整段展示，选择态直接取消
+            # 已钉住段落时右键先取消段落选中（保留原习惯）
             if self._result is not None and self._pinned_paragraph is not None:
                 self._pinned_paragraph = None
                 self.update()
+            elif self._result is not None or self._error \
+                    or (self.capture_only and self._capture_edit):
+                # 结果/失败/编辑态右键给操作菜单（复制/切模式/保存/钉住/重试/关闭），
+                # 不再一刀切直接关掉整个遮罩导致结果丢失
+                self._show_context_menu(event.globalPos())
             else:
+                # 框选/加载阶段右键仍按惯例取消遮罩
                 self._cancel_screenshot()
+
+    def _show_context_menu(self, global_pos):
+        """结果/失败/编辑态右键菜单：把常用动作集中到光标旁，关闭永远可选项"""
+        from PyQt5.QtWidgets import QAction, QMenu
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        menu.setStyleSheet(
+            'QMenu { background-color: #1e2430; color: #e5eaf2;'
+            ' border: 1px solid #333d4f; padding: 4px; }'
+            'QMenu::item:selected { background-color: #3b82f6; }')
+
+        def add(text, slot, checkable=False, checked=False):
+            act = QAction(text, menu)
+            if checkable:
+                act.setCheckable(True)
+                act.setChecked(checked)
+            act.triggered.connect(lambda _c=False, fn=slot: fn())
+            menu.addAction(act)
+            return act
+
+        if self._result is not None and not self.capture_only:
+            add('复制译文 (Ctrl+C)', lambda: self._copy_text_kind('translated'))
+            add('复制原文', lambda: self._copy_text_kind('original'))
+            menu.addSeparator()
+            for mode_key in result_render.MODES:
+                add(f'显示为：{result_render.MODE_LABELS[mode_key]}',
+                    lambda mk=mode_key: self._set_mode(mk),
+                    checkable=True, checked=(self._mode == mode_key))
+            menu.addSeparator()
+
+        if self._result is not None or (self.capture_only and self._capture_edit):
+            if not self.capture_only:
+                add('保存译图', lambda: self._save_image('translated'))
+            add('保存原图' if not self.capture_only else '保存截图',
+                lambda: self._save_image('original'))
+            add('复制译图' if not self.capture_only else '复制截图',
+                lambda: self._copy_image(
+                    'translated' if not self.capture_only else 'original'))
+            add('钉到屏幕 (P)', self._pin_result)
+            menu.addSeparator()
+
+        if not self.capture_only and (self._result is not None or self._error):
+            add('重新识别并翻译 (R)', lambda: self.retry_requested.emit())
+            menu.addSeparator()
+
+        add('关闭遮罩 (Esc)', self._cancel_screenshot)
+        menu.exec_(global_pos)
+        if self.isVisible():
+            self.activateWindow()
+            self.setFocus()
 
     def _handle_result_press(self, pos):
         """
@@ -2854,7 +3349,8 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
                 if not self._capture_editor.is_busy():
                     self._update_result_cursor(event.pos(), edges_only=True)
                 return
-        if self.capture_only and not self._capture_edit:
+        if not self._capture_edit and self._result is None \
+                and self._error is None:
             self._update_window_hover(event.pos())
             if not self.is_selecting:
                 self.update()
@@ -2871,16 +3367,25 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
 
     def wheelEvent(self, event):
         """
-        滚轮：截图编辑态调整线宽 / 字号
+        滚轮：截图编辑态调整线宽 / 字号；翻译结果态切换原文/双语/译文
 
-        有选中图元时改该图元，没选中时改当前工具的默认值；其它状态滚轮无关，
-        交回默认处理。
+        与新手引导及 README 的承诺保持一致（结果态滚轮切显示模式）。
         """
         if self.capture_only and self._capture_edit \
                 and self._capture_editor is not None:
             delta = event.angleDelta().y()
             if delta:
                 self._capture_editor.wheel(1 if delta > 0 else -1)
+            event.accept()
+            return
+        if self._result is not None and not self.is_selecting \
+                and not self.capture_only:
+            delta = event.angleDelta().y()
+            if delta:
+                now = time.monotonic()
+                if now - self._last_wheel_mode_ts >= 0.2:
+                    self._last_wheel_mode_ts = now
+                    self._cycle_mode(1 if delta > 0 else -1)
             event.accept()
             return
         event.ignore()
@@ -2900,8 +3405,10 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             self.is_selecting = False
             self._active_snap_lines = None
             # 单击（几乎没拖）且悬停在某个窗口上：直接选中整个窗口
-            if self.capture_only and self._window_hover_rect is not None \
-                    and self._press_pos is not None:
+            # （纯截图与翻译模式都支持；结果态单击窗口外仍保持原有恢复逻辑）
+            if self._window_hover_rect is not None \
+                    and self._result is None and not self._loading \
+                    and self._error is None and self._press_pos is not None:
                 drag = (abs(self.end.x() - self._press_pos.x())
                         + abs(self.end.y() - self._press_pos.y()))
                 if drag < self._MIN_SELECT_EDGE:
@@ -3140,6 +3647,13 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
                 self.setCursor(QCursor(Qt.ArrowCursor))
                 self.update()
                 return
+            if time.monotonic() - self._opened_ts < 0.35:
+                # 遮罩刚立起来时的第二击（托盘双击、连按两次热键落在遮罩上）
+                # 不能当成“用户不想截图了”把遮罩关掉
+                logger.debug("忽略遮罩刚弹出时的微选区取消")
+                self._press_pos = None
+                self.update()
+                return
             logger.info("选择区域太小，取消截图")
             self.screenshot_canceled.emit()
             self.close()
@@ -3151,19 +3665,10 @@ class ScreenshotWidget(CaptureSessionMixin, QWidget):
             self._cancel_screenshot()
             return
 
-        # 全屏图是物理像素，选区是逻辑坐标，按横纵缩放系数换算裁剪框。
-        # QRect 的 right()/bottom() 是闭区间（= left+width-1），PIL 的裁剪框
-        # 右/下沿是开区间：直接用 right()/bottom() 会少裁一像素，高分屏下
-        # 每边少掉的不止一像素，识别首尾字符就会被切掉
-        scale_x = self._grab_scale
-        scale_y = self._grab_scale_y
+        # 全屏图是物理像素，选区是逻辑坐标，按映射换算开区间裁剪框（右/下沿开区间，
+        # 不能用 right()/bottom() 闭区间，否则会少裁一像素，高分屏下切掉首尾字符）
         image_w, image_h = self.full_screen.size
-        box = (
-            max(0, min(image_w, int(round(rect.left() * scale_x)))),
-            max(0, min(image_h, int(round(rect.top() * scale_y)))),
-            max(0, min(image_w, int(round((rect.left() + rect.width()) * scale_x)))),
-            max(0, min(image_h, int(round((rect.top() + rect.height()) * scale_y)))),
-        )
+        box = self.local_rect_to_image_box(rect)
         if box[2] <= box[0] or box[3] <= box[1]:
             # 缩放换算后落不到有效像素（例如选区贴在桌面最右/下沿之外）
             logger.warning(f"选区换算到抓拍图后为空: {box}，取消截图")

@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import QLabel, QPushButton, QWidget, QHBoxLayout
 
 from . import result_render, vector_icons
 from .toolbar_combo import SmallComboBox, chrome_width, content_width
+from .toolbar_overflow import make_overflow_button, show_overflow_menu
 
 # 高度固定，宽度由内容决定；越宽时按 _TRIM_ORDER 逐级精简
 TOOLBAR_HEIGHT = 34
@@ -235,8 +236,9 @@ class OverlayToolbar(QWidget):
                 self.pin_button,
             ]
         else:
+            # 精简顺序按使用频率从低到高：先把重复度较高的图片/文本导出图标
+            # 收进溢出菜单，语言下拉与重译尽量留在外面；被精简的项仍可经「»」直达
             self._trimmable = [
-                self.lang_combo,
                 self.copy_translated_image_button,
                 self.copy_original_image_button,
                 self.save_translated_button,
@@ -244,10 +246,20 @@ class OverlayToolbar(QWidget):
                 self.text_translated_button,
                 self.text_original_button,
                 self.pin_button,
+                self.lang_combo,
                 self.retranslate_button,
             ]
+        self._trim_labels = {self.lang_combo: '目标语言'} \
+            if self.lang_combo is not None else {}
+        # 溢出按钮插在「×」之前：不改变最右收尾按钮（纯截图最右仍是复制）
+        self.overflow_button = make_overflow_button(self, self._show_more_menu)
+        layout.insertWidget(max(0, layout.indexOf(self.close_button)),
+                            self.overflow_button)
 
         self.set_mode(mode, emit=False)
+
+    def _show_more_menu(self):
+        show_overflow_menu(self, self._trimmable, self._trim_labels)
 
     def _make_button(self, text, checkable=False):
         """创建一个扁平小按钮（不抢焦点，避免遮罩失活）"""
@@ -369,12 +381,16 @@ class OverlayToolbar(QWidget):
         Returns:
             int: 调整后的宽度
         """
+        self.overflow_button.setVisible(False)
         for widget in self._trimmable:
             widget.setVisible(True)
-        for widget in self._trimmable:
-            if self.sizeHint().width() <= max_width:
-                break
-            widget.setVisible(False)
+        if self.sizeHint().width() > max_width:
+            # 需要精简时先把「»」按钮的宽度预留出来，避免出现菜单放不下
+            self.overflow_button.setVisible(True)
+            for widget in self._trimmable:
+                if self.sizeHint().width() <= max_width:
+                    break
+                widget.setVisible(False)
         self._sync_group_captions()
         return self.sizeHint().width()
 

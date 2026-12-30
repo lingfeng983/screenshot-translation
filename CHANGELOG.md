@@ -2,6 +2,46 @@
 
 所有显著改动记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased]
+
+### 修复
+- **设置页「测试翻译」隔离**：改用独立内存配置快照 + 独占短生命周期 `requests.Session`
+  （用完即关），不再把未保存的表单密钥写进实时 `ConfigManager` 内存，避免随后任意一次
+  setter 落盘把测试密钥泄进 `config.ini`（`main.py`）
+- **逐块翻译并发与连接生命周期**：逐块翻译改用 `TranslationManager` 常驻 4 线程池
+  并复用 thread-local Session；`reload_config` 关闭旧 Session 并通过代际标记让其它线程
+  自动换新 Session；OCR 不再向共享 provider 实例并发写 `deadline`（`managers/translation.py`、
+  `managers/ocr.py`、`managers/screenshot.py`）
+- **全局热键与托盘**：键盘钩子回退开启 `suppress=True`（避免热键透传给占用方重复触发）；
+  监听器重建迁移全部热键容器引用，不再只恢复单条热键；双后端注册均失败时看门狗可在主线程
+  自动重试自愈；托盘通知加序号定时器，旧定时器不会提前撤掉新通知（`managers/hotkey.py`、
+  `managers/tray.py`）
+- **遮罩交互与失败态**：失败卡片自动避让工具条；翻译模式开放悬停/单击选窗；结果态支持滚轮
+  三态切换与右键上下文菜单；初始 0.35s 微选区防误关；浮层按所在显示器局部区域夹取；复制失败
+  给出 toast 提示；翻译态保存统一走 `[Capture]` 配置；吸管取色同步工具条色盘并联动放大镜；
+  放大镜按物理像素整数倍放大与物理屏幕坐标显示；混合 DPI 多屏真正支持覆盖全部显示器
+  （按物理像素虚拟桌面 `SetWindowPos` 对齐并实测 `ClientToScreen`/`GetClientRect` 局部线性映射），
+  同时 `_run_screenshot` toggle 取消分支忽略遮罩刚弹出 0.35s 内的重复触发，真正堵住托盘双击
+  秒开秒关（Esc/关闭按钮直连取消路径不受影响）（`managers/screenshot.py`、
+  `managers/capture_session.py`、`managers/capture_editor.py`、`managers/capture_magnifier.py`）
+- **遮罩绘制开销与复杂背景覆盖**：有选区/结果矩形时外部暗化只画选区外 4 块互补矩形，选区底图
+  按源图像 `sourceRect` 局部贴图（不再整屏铺亮图+整屏暗角+重画选区三次全屏级绘制）；复杂花纹/立绘
+  背景块改用局部高斯模糊原图底 + 背景色半透明薄雾融合覆盖，纯色 UI 背景仍走单矩形快速路径；
+  QSpinBox 增加键盘 `↑/↓` 输入提示与悬停/聚焦边框高亮（`managers/screenshot.py`、
+  `managers/result_render.py`、`managers/styles.py`、`main.py`）
+- **工具条与长截图**：工具条超宽支持 `»` 溢出菜单收纳，不再直接砍掉语言下拉或字号色盘；
+  长截图改走独立 daemon 抓帧线程（不占业务 4 线程池），达到高度/段数/时长上限或抓帧中断提前
+  收尾时在结果窗顶部明确提示「长图未完整」，并减少拼接时的整段位图拷贝
+- **窗口枚举与钉住窗**：磁吸与活动窗口截图统一优先取 DWM 可见边框（检查 HRESULT 防全零覆盖），
+  全屏宿主过滤改用虚拟桌面总面积避免误滤副屏最大化窗口；钉住窗支持四边/四角拖拽缩放、光标方向
+  反馈、右上角悬浮关闭按钮与 `quick_save` 配置（`managers/window_enum.py`、
+  `managers/pin_window.py`）
+- **设置页与打包**：QSpinBox 滚轮不再误改数值（与 QComboBox 一样转发给页面滚动区）；快捷键
+  汇总区分「被其它程序占用」与「注册服务不可用」；新手引导补齐中文字体与蓝色主按钮样式；
+  背景取色环带众数占比低时回退颜色中位数；打包配置恢复 WebP 编码插件（`qwebp.dll`、
+  Pillow `_webp`），WebP 保存格式在打包版真正可用，缺失编码器时仍自动回退 PNG（`main.py`、
+  `managers/onboarding.py`、`managers/result_render.py`、`screenshot-translator.spec`）
+
 ## [v1.16.1] — 2026-12-27
 
 ### 变更

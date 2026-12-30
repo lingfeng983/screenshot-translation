@@ -19,6 +19,7 @@ from .capture_annotation import (
     DEFAULT_FONT_SIZE, DEFAULT_WIDTH, FONT_CHOICES, PRESET_COLORS, TOOLS,
     TOOL_LABELS, WIDTH_CHOICES)
 from .toolbar_combo import SmallComboBox, chrome_width, content_width
+from .toolbar_overflow import make_overflow_button, show_overflow_menu
 
 # 工具键 → 图标名（文字标注用 T 图标，避免与「提取文本」的文档图标混淆）
 _TOOL_ICONS = {
@@ -238,29 +239,41 @@ class CaptureToolbar(QWidget):
         self.copy_button.clicked.connect(self.copy_clicked.emit)
         layout.addWidget(self.copy_button)
 
-        # 宽度不够时按「先省次要、后省核心」的顺序折叠
+        # 宽度不够时按「先省低频专项、再省次要属性、后省常用图形工具」折叠；
+        # 所有被折叠的项仍可通过「»」溢出菜单访问，不会彻底失联
         self._trimmable = [
-            self.font_combo,
             self.scroll_button,
             self.ocr_button,
-            self.width_combo,
-            self.color_combo,
             self._tool_buttons['eraser'],
             self._tool_buttons['mosaic'],
             self._tool_buttons['step'],
-            self._tool_buttons['text'],
-            self._tool_buttons['highlight'],
-            self._tool_buttons['pen'],
             self.eyedropper_button,
             self.redo_button,
+            self._tool_buttons['highlight'],
+            self._tool_buttons['pen'],
+            self.font_combo,
+            self.width_combo,
+            self.color_combo,
+            self._tool_buttons['text'],
             self._tool_buttons['ellipse'],
             self._tool_buttons['line'],
             self._tool_buttons['arrow'],
         ]
+        self._trim_labels = {
+            self.color_combo: '标注颜色',
+            self.width_combo: '线宽',
+            self.font_combo: '字号',
+        }
+        self.overflow_button = make_overflow_button(self, self._show_more_menu)
+        layout.insertWidget(layout.indexOf(self.cancel_button),
+                            self.overflow_button)
 
         self.set_tool(tool)
         self.set_color(color)
         self.set_undo_state(False, False)
+
+    def _show_more_menu(self):
+        show_overflow_menu(self, self._trimmable, self._trim_labels)
 
     # ---- 构造辅助 ----
 
@@ -386,12 +399,15 @@ class CaptureToolbar(QWidget):
 
     def fit_width(self, max_width):
         """每次按当前可用宽度重算，保证宽选区里被藏掉的按钮能回来"""
+        self.overflow_button.setVisible(False)
         for widget in self._trimmable:
             widget.setVisible(True)
-        for widget in self._trimmable:
-            if self.sizeHint().width() <= max_width:
-                break
-            widget.setVisible(False)
+        if self.sizeHint().width() > max_width:
+            self.overflow_button.setVisible(True)
+            for widget in self._trimmable:
+                if self.sizeHint().width() <= max_width:
+                    break
+                widget.setVisible(False)
         return self.sizeHint().width()
 
     def preferred_width(self):

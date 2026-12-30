@@ -520,6 +520,10 @@ class CaptureEditor:
 
     def mouse_move(self, pos):
         local = self._local(pos)
+        if self.eyedropper_mode:
+            # 吸管激活时移动光标要驱动放大镜实时跟随
+            self.host.update()
+            return True
         if self._transform is not None:
             self._apply_transform(local)
             return True
@@ -610,9 +614,13 @@ class CaptureEditor:
         hex_color = capture_magnifier.color_hex(rgb)
         if hex_color:
             self.color = hex_color
+            # 同步工具条颜色下拉并触发节流偏好落盘（原来只改内部字段，
+            # 工具条上显示的还是旧颜色，用户不知道画笔已经换了色）
+            self._emit_style('color', hex_color)
             logger.info(f"取色: {hex_color}")
         self.eyedropper_mode = False
         self._notify()
+        self.host.update()
 
     # ---- 文字输入 ----
 
@@ -627,7 +635,16 @@ class CaptureEditor:
         if anchor is None or anchor.isEmpty():
             anchor = self.host.rect()
         width = max(180, min(420, int(anchor.width() * 0.6)))
-        edit.setGeometry(int(pos.x()), int(pos.y()), width, self.font_size + 14)
+        height = self.font_size + 14
+        # 水平/垂直双向夹取到选区（选区比输入框窄时贴选区左/上沿），
+        # 再兜底夹回宿主窗口内，避免在右边缘输入时输入框跑出屏幕
+        x_min, x_max = int(anchor.left()), int(anchor.right()) - width + 1
+        y_min, y_max = int(anchor.top()), int(anchor.bottom()) - height + 1
+        x = max(min(x_min, x_max), min(int(pos.x()), max(x_min, x_max)))
+        y = max(min(y_min, y_max), min(int(pos.y()), max(y_min, y_max)))
+        x = max(0, min(x, max(0, self.host.width() - width)))
+        y = max(0, min(y, max(0, self.host.height() - height)))
+        edit.setGeometry(x, y, width, height)
         edit.setStyleSheet(
             'QLineEdit { background: rgba(255,255,255,235); color: #1f2430;'
             ' border: 2px solid #3b82f6; border-radius: 5px; padding: 2px 6px; }')

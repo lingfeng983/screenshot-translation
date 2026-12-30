@@ -88,7 +88,7 @@ def make_overlay(capture_only=True, page=PAGE):
     from managers import result_render
     from managers.screenshot import ScreenshotWidget
 
-    widget = ScreenshotWidget(capture_only=capture_only)
+    widget = ScreenshotWidget(capture_only=capture_only, grab_desktop=False)
     image = Image.new('RGB', page, 'white')
     draw = ImageDraw.Draw(image)
     draw.rectangle((page[0] // 2, 0, page[0] - 1, page[1] - 1), fill=(28, 44, 66))
@@ -220,6 +220,35 @@ def test_failure_state_is_actionable(qapp):
     assert not toolbar.isHidden(), "失败态操作条被隐藏了"
     assert widget._error_title == '处理失败'
     assert widget._diagnosis, "失败态缺诊断行"
+
+    # 几何断言：失败卡片不得与失败操作条重叠（含贴近屏幕下沿向上翻转的场景）
+    from PyQt5.QtGui import QPainter
+    from managers import result_render
+
+    anchor, title, body, footer = widget._error_card()
+    width = min(result_render.CARD_MAX_WIDTH,
+                max(280, anchor.width() if anchor else 280))
+    tmp_pixmap = QPixmap(16, 16)
+    measure_painter = QPainter(tmp_pixmap)
+    size, _lines = result_render.card_content_size(
+        measure_painter, body, title, footer, width)
+    measure_painter.end()
+
+    expected = widget._avoid_toolbar_overlap(
+        result_render.card_geometry(
+            widget._card_anchor(anchor), widget.rect(), size))
+    assert not expected.intersects(toolbar.geometry()), \
+        f"失败卡片与失败工具条重叠: {expected} vs {toolbar.geometry()}"
+
+    # 把选区压到屏幕最底部，强制工具条和卡片都触发向上翻转，再算一次
+    widget._result_rect = QRect(60, widget.height() - 90, 300, 80)
+    widget._show_toolbar()
+    flipped = widget._avoid_toolbar_overlap(
+        result_render.card_geometry(
+            widget._card_anchor(widget._result_rect), widget.rect(), size))
+    assert not flipped.intersects(toolbar.geometry()), \
+        f"翻转后失败卡片仍与工具条重叠: {flipped} vs {toolbar.geometry()}"
+
     grab(widget, '11_error_state')
     widget.close()
 

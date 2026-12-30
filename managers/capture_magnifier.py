@@ -75,9 +75,12 @@ def color_hex(rgb):
 
 
 def draw_magnifier(painter, pos, source, scale, screen_rect,
-                   sample_edge=SAMPLE_EDGE, zoom=ZOOM):
+                   sample_edge=SAMPLE_EDGE, zoom=ZOOM, origin=(0, 0)):
     """
-    在光标附近画放大镜（含十字线与坐标/RGB 信息条）
+    在光标附近画放大镜（含十字线与屏幕物理坐标/RGB 信息条）
+
+    按固定物理像素块取样、按整数逻辑像素倍率放大：DPI≠100% 时每个物理
+    像素占的逻辑宽度完全一致，不会出现像素格宽窄不一。
 
     Args:
         painter (QPainter): 遮罩画布
@@ -85,24 +88,26 @@ def draw_magnifier(painter, pos, source, scale, screen_rect,
         source (PIL.Image.Image): 整屏冻结抓拍（物理像素）
         scale (float): 逻辑 → 物理像素倍率
         screen_rect (QRect): 遮罩可用范围，用于夹取放大镜位置
-        sample_edge (int): 取样边长（逻辑像素）
-        zoom (int): 放大倍数
+        sample_edge (int): 取样边长（物理像素个数）
+        zoom (int): 每个物理像素放大的逻辑像素边长（取整保证像素格均匀）
+        origin: 整屏抓拍左上角对应的屏幕物理坐标（多屏负原点时换算用）
 
     Returns:
         QRect or None: 本次绘制占用的矩形，供调用方做局部 update
     """
     if source is None or not painter.isActive():
         return None
-    size = sample_edge * zoom
-    # 取样框（逻辑坐标）
-    half = sample_edge / 2
-    lx, ly = pos.x() - half, pos.y() - half
-    sx = int(lx * scale)
-    sy = int(ly * scale)
-    sw = max(1, int(sample_edge * scale))
-    sh = max(1, int(sample_edge * scale))
-    sx = max(0, min(sx, source.width - sw))
-    sy = max(0, min(sy, source.height - sh))
+    phys_edge = max(4, int(sample_edge))
+    cell = max(1, int(round(zoom)))
+    size = phys_edge * cell
+    # 以光标物理像素为中心取 phys_edge × phys_edge 的物理像素块
+    scale = scale or 1.0
+    cx_px, cy_px = int(pos.x() * scale), int(pos.y() * scale)
+    half_px = phys_edge // 2
+    sx = max(0, min(cx_px - half_px, max(0, source.width - phys_edge)))
+    sy = max(0, min(cy_px - half_px, max(0, source.height - phys_edge)))
+    sw = sh = phys_edge
+    # 夹取后若贴边，中心光标对应的像素位置可能偏离框中心，十字线改画中心近似
 
     patch = source.crop((sx, sy, sx + sw, sy + sh))
     tile = pil_to_qpixmap(patch)
@@ -142,7 +147,10 @@ def draw_magnifier(painter, pos, source, scale, screen_rect,
         painter.drawRect(box.adjusted(0, 0, -1, -1))
 
         rgb = pixel_at(source, pos.x(), pos.y(), scale)
-        text = f"{pos.x()}, {pos.y()}"
+        # 显示屏幕物理像素坐标（用户拿去对设计稿/游戏坐标时直接可用）
+        screen_x = cx_px + (origin[0] if origin else 0)
+        screen_y = cy_px + (origin[1] if origin else 0)
+        text = f"{screen_x}, {screen_y}"
         if rgb:
             text = f"{text}  {color_hex(rgb)}  {rgb[0]},{rgb[1]},{rgb[2]}"
         painter.setPen(QPen(_FG))

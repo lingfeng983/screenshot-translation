@@ -66,6 +66,9 @@ class ScrollProgress:
         self.height = height
         self.segments = 1
         self.hint = _IDLE_HINT
+        # 是否因上限/抓帧中断提前结束（区别于用户点「完成」的正常收尾）
+        self.truncated = False
+        self.stop_reason = ''
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
@@ -261,8 +264,13 @@ def stitch_segments(segments):
     out = Image.new('RGB', (width, height))
     y = 0
     for image, seg_h in segments:
-        part = image.crop((0, 0, width, min(seg_h, image.height)))
-        out.paste(part, (0, y))
+        # 整段高度一致时直接复用原图粘贴，避免拼接瞬间再复制一份大位图推高内存峰值
+        take = min(seg_h, image.height)
+        if take == image.height and image.width == width:
+            out.paste(image, (0, y))
+        else:
+            part = image.crop((0, 0, width, take))
+            out.paste(part, (0, y))
         y += seg_h
     return out
 
@@ -415,8 +423,15 @@ def capture_scrolling(context, first_image, *, poll_ms=POLL_MS,
     state.height = total
     state.segments = 1
     state.hint = _IDLE_HINT
+    state.truncated = False
+    state.stop_reason = ''
     interval = max(0.02, poll_ms / 1000.0)
     started = time.monotonic()
+
+    def _stop_truncated(reason, hint):
+        state.truncated = True
+        state.stop_reason = reason
+        state.hint = hint
 
     while True:
         if cancel_event is not None and cancel_event.is_set():
@@ -425,17 +440,19 @@ def capture_scrolling(context, first_image, *, poll_ms=POLL_MS,
         if finish_event is not None and finish_event.is_set():
             break
         if total >= max_height:
-            state.hint = f'已达高度上限 {max_height} px'
+            _stop_truncated('max_height', f'已达高度上限 {max_height} px，长图未完整')
             break
-        if len(segments) >= MAX_SEGMENTS \
-                or time.monotonic() - started > MAX_DURATION_SECONDS:
-            state.hint = '已达本次长截图上限'
+        if len(segments) >= MAX_SEGMENTS:
+            _stop_truncated('max_segments', '已达长截图段数上限，长图未完整')
+            break
+        if time.monotonic() - started > MAX_DURATION_SECONDS:
+            _stop_truncated('max_duration', '已达长截图时长上限，长图未完整')
             break
 
         time.sleep(interval)
         frame = grab(context)
         if frame is None or frame.size != first_image.size:
-            state.hint = '抓帧中断，点「完成」保留已拼接部分'
+            _stop_truncated('grab_error', '抓帧中断，长图可能未完整（点「完成」保留已拼接部分）')
             break
 
         # 画面没动就继续等，用户想滚多久都行
@@ -452,6 +469,18 @@ def capture_scrolling(context, first_image, *, poll_ms=POLL_MS,
         added = frame.height - overlap
         if added < MIN_ADDED:
             continue
+        if total + added > max_height:
+            added = max_height - total
+            if added < MIN_ADDED:
+                _stop_truncated('max_height', f'已达高度上限 {max_height} px，长图未完整')
+                break
+            segments.append((
+                frame.crop((0, overlap, frame.width, overlap + added)), added))
+            total += added
+            state.height = total
+            state.segments = len(segments)
+            _stop_truncated('max_height', f'已达高度上限 {max_height} px，长图未完整')
+            break
 
         # 只把新增那一段接上去，避免重复内容
         segments.append((frame.crop((0, overlap, frame.width, frame.height)),

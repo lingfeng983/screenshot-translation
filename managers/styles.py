@@ -110,9 +110,12 @@ QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox {{
     selection-background-color: {p['accent']};
     selection-color: {p['selection_text']};
 }}
-QLineEdit:hover, QTextEdit:hover, QPlainTextEdit:hover {{ border-color: {p['accent_hover']}; }}
-QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {{
+QLineEdit:hover, QTextEdit:hover, QPlainTextEdit:hover,
+QSpinBox:hover, QDoubleSpinBox:hover {{ border-color: {p['accent_hover']}; }}
+QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus,
+QSpinBox:focus, QDoubleSpinBox:focus {{
     border: 1px solid {p['accent']};
+    background-color: {p['input_bg']};
 }}
 QLineEdit:disabled, QTextEdit:disabled {{
     color: {p['text_sub']};

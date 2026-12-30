@@ -102,13 +102,20 @@ class CaptureSessionMixin:
     def _on_capture_state_changed(self, can_undo, can_redo):
         if self._capture_toolbar is not None:
             self._capture_toolbar.set_undo_state(can_undo, can_redo)
+            if self._capture_editor is not None:
+                # 吸管取色完成或 Esc 退出时，同步工具条吸管按钮选中态与当前色
+                editor = self._capture_editor
+                self._capture_toolbar.set_eyedropper(editor.eyedropper_mode)
+                self._capture_toolbar.set_color(editor.color)
 
     def _on_capture_style_changed(self, kind, value):
-        """线宽/字号变化：同步工具条下拉的选中项，并安排一次偏好落盘"""
+        """线宽/字号/取色变化：同步工具条下拉的选中项，并安排一次偏好落盘"""
         toolbar = self._capture_toolbar
         if toolbar is not None:
             if kind == 'width':
                 toolbar.set_width(value)
+            elif kind == 'color':
+                toolbar.set_color(value)
             else:
                 toolbar.set_font_size(value)
         self._schedule_persist_pref()
@@ -197,15 +204,21 @@ class CaptureSessionMixin:
         if image is None or rect is None:
             return
         from .capture_scroll import MAX_DURATION_SECONDS
-        scale_x = self._grab_scale or 1.0
-        scale_y = self._grab_scale_y or 1.0
-        context = {
-            # 相对整屏抓拍图的物理像素裁剪框：与 _confirm_selection 同算法
-            'crop_box': (
+        # 相对整屏抓拍图的物理像素开区间裁剪框：与 _confirm_selection 同一映射
+        # （混合 DPI 校准时含局部原点物理偏移与横纵各自倍率）
+        to_box = getattr(self, 'local_rect_to_image_box', None)
+        if callable(to_box):
+            crop_box = to_box(rect)
+        else:
+            scale_x = self._grab_scale or 1.0
+            scale_y = self._grab_scale_y or 1.0
+            crop_box = (
                 max(0, int(rect.left() * scale_x)),
                 max(0, int(rect.top() * scale_y)),
                 int((rect.left() + rect.width()) * scale_x),
-                int((rect.top() + rect.height()) * scale_y)),
+                int((rect.top() + rect.height()) * scale_y))
+        context = {
+            'crop_box': crop_box,
             'all_screens': bool(self._cover_all_screens),
         }
         # 当次会话由用户决定何时结束，兜底时限得放到抓帧线程的上限之外
@@ -226,7 +239,10 @@ class CaptureSessionMixin:
         width, height = size.width(), size.height()
         origin = self._desktop_rect.topLeft()
         selection = QRect(self._result_rect or self.rect()).translated(origin)
-        screen = QApplication.primaryScreen()
+        # 放在选区所在显示器的可用区域（副屏选区横幅落在副屏而不是主屏）；
+        # 四个角都与选区相交时不显示横幅，避免污染抓帧内容，靠热键结束
+        screen = (QApplication.screenAt(selection.center())
+                  or QApplication.primaryScreen())
         area = (screen.availableGeometry() if screen is not None
                 else QRect(0, 0, self.screen_width, self.screen_height))
         candidates = (
@@ -324,11 +340,19 @@ class CaptureSessionMixin:
         取消或没拼出图时仍恢复原编辑态，方便重新选区或重试；成功时把长图
         交给独立预览窗（可滚动/缩放/复制/保存），遮罩随即收起并释放。
         """
+        truncated = bool(getattr(self, '_scroll_truncated', False))
+        self._scroll_truncated = False
         self.hide_scroll_banner()
         self.set_capture_busy(False)
         if canceled or image is None or image.width <= 0 or image.height <= 0:
             self._restore_after_scroll()
-            self._show_capture_toast('已取消长截图' if canceled else '长截图未完成')
+            if canceled:
+                toast = '已取消长截图'
+            elif truncated:
+                toast = '长截图已达上限或中断，未生成有效长图'
+            else:
+                toast = '长截图未完成'
+            self._show_capture_toast(toast, duration_ms=3200 if truncated else 1800)
             return
         pixmap = result_render.pil_to_qpixmap(image)
         if pixmap is None:
@@ -362,6 +386,10 @@ class CaptureSessionMixin:
             self._restore_after_scroll()
             self._show_capture_toast('长图生成失败')
             return
+        if truncated and hasattr(window, 'set_notice'):
+            window.set_notice(
+                f'注意：本次长截图因达到高度/段数上限或抓帧中断提前结束，'
+                f'当前 {image.width}×{image.height} 可能未包含全部滚动内容')
         # 结果窗是独立窗口，不随遮罩关闭。这里借 screenshot_canceled 让管理器
         # 释放遮罩引用并恢复弹窗能力（它是唯一的「遮罩已结束」信号）。
         self._hide_toolbar()

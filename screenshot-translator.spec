@@ -182,8 +182,8 @@ _QT_UNUSED = {
     'qwebgl.dll',
     # 硬件/软件 OpenGL 兜底；Windows 自带 opengl32.dll，QWidget 光栅绘制不需要它
     'opengl32sw.dll', 'libegl.dll', 'libglesv2.dll', 'd3dcompiler_47.dll',
-    # 图像格式插件：只读写 PNG/JPEG（PNG 编解码在 Qt5Gui 内，不需要插件）
-    'qtiff.dll', 'qwebp.dll',
+    # 图像格式插件：设置页提供 WebP 保存格式，qwebp.dll 必须随包分发（只剔除 TIFF）
+    'qtiff.dll',
     # 本项目不建数据库、不解析 SVG/TIFF
     'qsqlite.dll', 'qt5sql.dll', 'qt5svg.dll',
     # OpenCV 的视频 IO 后端（约 29MB）：只做图像解码与几何变换，永不打开摄像头/视频
@@ -202,8 +202,8 @@ _DROP_DIR_PREFIXES = (
     # OpenCV 自带的 Haar 分类器、示例数据等，本项目一个都用不到
     os.path.join('cv2', 'data').lower(),
 )
-# Pillow 的图片格式扩展：本应用只读写 PNG/JPEG（截屏与保存结果）
-_PIL_UNUSED_PREFIX = ('_avif', '_webp', '_webpmux', '_imagingtk', '_fpdf')
+# Pillow 的图片格式扩展：保留 PNG/JPEG/WebP，剔除 AVIF 与 tkinter 桥接
+_PIL_UNUSED_PREFIX = ('_avif', '_imagingtk', '_fpdf')
 
 
 def _dropped(entry):

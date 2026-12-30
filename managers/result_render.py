@@ -15,6 +15,7 @@
 from collections import Counter
 import weakref
 
+from PIL import Image, ImageFilter
 from PyQt5.QtCore import Qt, QRect
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPen
 
@@ -42,12 +43,19 @@ COVER_PAD_MAX = 6
 COVER_PAD_Y = 2
 # 双语模式下原文行压缩到原行高的比例
 BILINGUAL_SOURCE_RATIO = 0.72
+# 复杂背景覆盖（CG/立绘/花纹底）：外扩环带像素到背景中位色平均色差超过阈值时，
+# 不再用单一纯色矩形贴底，改用局部高斯模糊原图 + 背景色半透明薄雾，兼顾压掉原文
+# 与融合周围花纹色调，消除大块“补丁感”。
+COMPLEX_BG_DISTANCE = 32.0
+COMPLEX_BLUR_RATIO = 0.28
+COMPLEX_VEIL_ALPHA = 158
 # 覆盖文字的最小/最大字号（像素）
 FONT_MIN_PX = 9
 FONT_MAX_PX = 40
 
 # 结果态排版缓存：只服务当前这一张选区图（见 _layout_cache_for）
 _LAYOUT_CACHE: dict = {}
+_LAYOUT_PATCH_CACHE: dict = {}  # 复杂背景模糊底图缓存：(块几何, target几何) -> QImage
 _LAYOUT_OWNER = None
 _LAYOUT_SCALE = None
 
@@ -238,7 +246,14 @@ def dominant_colors(image, rect, scale=1.0, scale_y=None):
         counts = Counter(ring)
         if not counts:
             return QColor('#ffffff'), QColor('#111111')
-        bg_rgb = counts.most_common(1)[0][0]
+        top_color, top_hits = counts.most_common(1)[0]
+        if top_hits < max(2, int(len(ring) * 0.35)):
+            # 复杂花纹/立绘背景：众数往往只是某一个孤立像素的颜色，整块涂上
+            # 补丁感极强；改用外扩环带各通道中位数，与周围色调更融合
+            bg_rgb = tuple(sorted(c[i] for c in ring)[len(ring) // 2]
+                           for i in range(3))
+        else:
+            bg_rgb = top_color
 
         inner = physical.intersected(QRect(0, 0, width, height))
         fg_rgb = _foreground_pixel(image, inner, bg_rgb)
@@ -544,18 +559,104 @@ def _layout_cache_for(image, scale, scale_y=None):
     Returns:
         dict: 以 (块矩形, 译文, 模式, 可借用高度) 为键的排版结果
     """
-    global _LAYOUT_CACHE, _LAYOUT_OWNER, _LAYOUT_SCALE
+    global _LAYOUT_CACHE, _LAYOUT_PATCH_CACHE, _LAYOUT_OWNER, _LAYOUT_SCALE
 
     scale_y = scale if scale_y is None else scale_y
     owner = _LAYOUT_OWNER() if _LAYOUT_OWNER is not None else None
     if owner is not image or _LAYOUT_SCALE != (scale, scale_y):
         _LAYOUT_CACHE = {}
+        _LAYOUT_PATCH_CACHE = {}
         _LAYOUT_SCALE = (scale, scale_y)
         try:
             _LAYOUT_OWNER = weakref.ref(image)
         except TypeError:
             _LAYOUT_OWNER = None
     return _LAYOUT_CACHE
+
+
+def _ring_background_distance(ring, bg_rgb):
+    """外扩环带像素到背景色的平均 RGB 距离（衡量背景花纹/渐变复杂程度）"""
+    if not ring:
+        return 0.0
+    total = sum(_distance(p, bg_rgb) for p in ring)
+    return total / len(ring)
+
+
+def is_complex_background(image, rect, bg_rgb, scale=1.0, scale_y=None):
+    """
+    判断块背景是否为花纹/立绘等复杂底纹（而非纯色或近似纯色 UI 背景）
+
+    只采样块外扩环带像素：UI 纯色背景环带平均色差通常 <10，平滑渐变多在 10~25，
+    花纹/CG 背景普遍 >32。判定只发生在每块一次的排版缓存构建时。
+    """
+    try:
+        scale_y = scale if scale_y is None else scale_y
+        width, height = image.size
+        physical = QRect(int(rect.x() * scale), int(rect.y() * scale_y),
+                         max(1, int(rect.width() * scale)),
+                         max(1, int(rect.height() * scale_y)))
+        outer = physical.adjusted(-6, -6, 6, 6).intersected(
+            QRect(0, 0, width, height))
+        ring = _border_pixels(image, outer)
+        if len(ring) < 12:
+            return False
+        return _ring_background_distance(ring, bg_rgb) >= COMPLEX_BG_DISTANCE
+    except Exception:
+        return False
+
+
+def _to_qimage(image_rgb):
+    """PIL RGB 图转独立 QImage（深拷贝，不共享随垃圾回收失效的内存）"""
+    rgb = image_rgb.convert('RGB')
+    qimage = QImage(rgb.tobytes(), rgb.width, rgb.height,
+                    rgb.width * 3, QImage.Format_RGB888)
+    return qimage.copy()
+
+
+def _build_blur_patch(image, target, origin, scale, scale_y, bg_rgb, block_height):
+    """
+    为复杂背景块构建一块与画布 target 区域对应的局部模糊底图（QImage）
+
+    先按块在物理选区图中的位置外扩取样再做大半径高斯模糊，让文字笔画彻底化开
+    同时保留局部颜色走向；随后叠加一层背景色薄雾压低残影（在绘制阶段叠加）。
+    """
+    try:
+        pad = int(max(8, block_height * scale * COMPLEX_BLUR_RATIO * 2)) + 4
+        # target 为画布坐标，先换回选区逻辑坐标再换算图像物理像素
+        local_l = target.left() - origin.x()
+        local_t = target.top() - origin.y()
+        ix1 = int(local_l * scale) - pad
+        iy1 = int(local_t * scale_y) - pad
+        ix2 = int((local_l + target.width()) * scale) + pad
+        iy2 = int((local_t + target.height()) * scale_y) + pad
+        w, h = image.size
+        sx1, sy1 = max(0, ix1), max(0, iy1)
+        sx2, sy2 = min(w, ix2), min(h, iy2)
+        if sx2 <= sx1 or sy2 <= sy1:
+            return None
+        crop = image.crop((sx1, sy1, sx2, sy2)).convert('RGB')
+        radius = max(4.0, float(block_height * scale) * COMPLEX_BLUR_RATIO)
+        blurred = crop.filter(ImageFilter.GaussianBlur(radius=radius))
+        # 裁掉外扩的羽化边，只留与目标区域严格对应的部分（按线性比例映射）
+        crop_w, crop_h = crop.size
+        inner_w = int(round(target.width() * scale))
+        inner_h = int(round(target.height() * scale_y))
+        if inner_w > 0 and inner_h > 0 and crop_w > 0 and crop_h > 0:
+            # 目标区域左/上沿在 crop 内的位置（未夹取前的偏移可能为负，按比例算）
+            frac_l = (int(local_l * scale) - sx1) / max(1.0, float(ix2 - ix1))
+            frac_t = (int(local_t * scale_y) - sy1) / max(1.0, float(iy2 - iy1))
+            bx1 = max(0, min(crop_w - 1, int(round(frac_l * crop_w))))
+            by1 = max(0, min(crop_h - 1, int(round(frac_t * crop_h))))
+            bx2 = max(bx1 + 1, min(crop_w, int(round(
+                frac_l * crop_w + inner_w / max(1.0, float(ix2 - ix1)) * crop_w))))
+            by2 = max(by1 + 1, min(crop_h, int(round(
+                frac_t * crop_h + inner_h / max(1.0, float(iy2 - iy1)) * crop_h))))
+            patch = blurred.crop((bx1, by1, bx2, by2))
+        else:
+            patch = blurred
+        return _to_qimage(patch)
+    except Exception:
+        return None
 
 
 def _layout_block(painter, image, rect, text, mode, scale, avail, scale_y=None):
@@ -567,7 +668,7 @@ def _layout_block(painter, image, rect, text, mode, scale, avail, scale_y=None):
     不改译文时结果不变，所以缓存起来。
 
     Returns:
-        tuple: (背景色, 前景色, 字体, 行列表, 原文字号, 原文行高, 行高)
+        tuple: (背景色, 前景色, 字体, 行列表, 原文字号, 原文行高, 行高, 复杂底覆盖补丁或None)
     """
     bg, fg = dominant_colors(image, rect, scale, scale_y)
     base_px = int(rect.height() * 0.78)
@@ -581,7 +682,12 @@ def _layout_block(painter, image, rect, text, mode, scale, avail, scale_y=None):
                 painter, text,
                 QRect(0, 0, rect.width(), avail - source_height), base_px)
     line_height = max(1, QFontMetrics(font).lineSpacing())
-    return bg, fg, font, lines, source_px, source_height, line_height
+
+    # 判定是否复杂花纹背景（布尔标记随排版缓存复用）；模糊底图在绘制时按最终
+    # target 尺寸懒生成并缓存进 _LAYOUT_PATCH_CACHE，纯色块保持 False 走快速路径。
+    complex_bg = is_complex_background(image, rect, (bg.red(), bg.green(), bg.blue()),
+                                       scale, scale_y)
+    return bg, fg, font, lines, source_px, source_height, line_height, complex_bg
 
 
 def paint_blocks(painter, image, blocks, texts, origin, mode, scale=1.0,
@@ -638,7 +744,7 @@ def paint_blocks(painter, image, blocks, texts, origin, mode, scale=1.0,
             layout = _layout_block(painter, image, rect, text, mode, scale,
                                    avail, scale_y)
             cache[key] = layout
-        bg, fg, font, lines, source_px, source_height, line_height = layout
+        bg, fg, font, lines, source_px, source_height, line_height, complex_bg = layout
 
         # 覆盖块高度按实际排版内容收敛，多出的留白会压住下面的原文行
         content = source_height + len(lines) * line_height
@@ -647,8 +753,31 @@ def paint_blocks(painter, image, blocks, texts, origin, mode, scale=1.0,
         target.setHeight(max(rect.height(), min(content, avail)) + 2 * COVER_PAD_Y)
 
         painter.setPen(Qt.NoPen)
-        painter.setBrush(bg)
-        painter.drawRect(target)
+        drew_underlay = False
+        if complex_bg and isinstance(painter, QPainter):
+            # 复杂花纹/立绘背景：用局部模糊原图底 + 背景色半透明薄雾代替整块纯色补丁，
+            # 模糊半径已把文字笔画化开，薄雾进一步压低残影并统一前景对比度。
+            patch_key = (key, target.x(), target.y(), target.width(), target.height())
+            patch_img = _LAYOUT_PATCH_CACHE.get(patch_key)
+            if patch_img is None:
+                patch_img = _build_blur_patch(
+                    image, target, origin, scale, scale_y,
+                    (bg.red(), bg.green(), bg.blue()), rect.height())
+                if patch_img is not None:
+                    _LAYOUT_PATCH_CACHE[patch_key] = patch_img
+            if patch_img is not None:
+                painter.save()
+                painter.drawImage(target, patch_img)
+                veil = QColor(bg)
+                veil.setAlpha(COMPLEX_VEIL_ALPHA)
+                painter.setBrush(veil)
+                painter.drawRect(target)
+                painter.restore()
+                drew_underlay = True
+        if not drew_underlay:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(bg)
+            painter.drawRect(target)
 
         # 译文模式没有原文行要画，字体也必须换成 fit_text 缩排用的那个：
         # 行高、折行宽度全按它算，沿用画布当前字体会把译文画成另一个字号

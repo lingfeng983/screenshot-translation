@@ -169,6 +169,11 @@ class LongCaptureResultWindow(QDialog):
             'border: 1px solid #d8dee9; border-radius: 8px; }')
         layout.addWidget(self.scroll_area, 1)
 
+    def set_notice(self, message):
+        """在顶部信息行显示醒目的截断/异常提示（长图未完整时告知用户）"""
+        self.info_label.setText(message)
+        self.info_label.setStyleSheet('color: #b45309; font-weight: 600;')
+
     # ------------------------------------------------------------------
     # 缩放
     # ------------------------------------------------------------------

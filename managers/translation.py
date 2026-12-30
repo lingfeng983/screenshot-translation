@@ -8,6 +8,7 @@
 扩展方式：在 managers/providers/ 下新建符合约定的模块即可自动注册
 """
 
+import concurrent.futures
 import logging
 import threading
 import time
@@ -102,6 +103,14 @@ class TranslationManager(ProviderChainManager):
         self._session_local = threading.local()
         self._sessions = set()
         self._session_lock = threading.Lock()
+        # 会话代际：reload_config 关闭旧连接池后递增，其他线程 thread-local
+        # 里还持有的旧 Session 会在下次使用时自动换新并登记进 _sessions
+        self._session_gen = 0
+        # 逐块兜底翻译的常驻专用池：固定 worker 数保证 thread-local Session
+        # 数量有上限（不再每次新建临时池把短命线程的 Session 永久攒进 _sessions）
+        self._block_pool = None
+        self._block_pool_lock = threading.Lock()
+        self._BLOCK_POOL_WORKERS = 4
         self._closed = False
 
         # 加载配置
@@ -175,7 +184,8 @@ class TranslationManager(ProviderChainManager):
             logger.error(f"加载配置失败: {e}")
 
     def reload_config(self):
-        """重新加载配置（配置窗口保存后调用）"""
+        """重新加载配置（配置窗口保存后调用），同时释放旧的空闲连接池"""
+        self._close_all_sessions()
         self._load_config()
 
     def set_api_type(self, api_type):
@@ -291,22 +301,24 @@ class TranslationManager(ProviderChainManager):
             requests.Session: 当前线程专用会话
         """
         session = getattr(self._session_local, 'session', None)
+        if session is not None and \
+                getattr(session, '_tm_gen', None) != self._session_gen:
+            session = None
         if session is None:
             # 延迟导入：启动期不需要 urllib3，首个翻译请求（或预热）时再付
             import requests
             session = requests.Session()
+            session._tm_gen = self._session_gen
             self._session_local.session = session
             with self._session_lock:
                 if not self._closed:
                     self._sessions.add(session)
         return session
 
-    def close(self):
-        """释放所有线程的连接池（退出清理时调用，可重复调用）"""
-        if self._closed:
-            return
-        self._closed = True
+    def _close_all_sessions(self):
+        """关闭并清空当前登记的连接池，其他线程持有的旧会话按代际自动淘汰"""
         with self._session_lock:
+            self._session_gen += 1
             sessions = list(self._sessions)
             self._sessions.clear()
         for session in sessions:
@@ -314,6 +326,49 @@ class TranslationManager(ProviderChainManager):
                 session.close()
             except Exception as e:
                 logger.debug(f"关闭翻译连接池失败: {e}")
+
+    def map_in_block_pool(self, fn, items, workers=4):
+        """
+        在常驻逐块翻译池里并发执行 fn（供逐块兜底复用 worker 与连接）
+
+        Args:
+            fn: 单元素处理函数
+            items: 输入可迭代对象
+            workers: 本次任务希望的并发度（上限 _BLOCK_POOL_WORKERS）
+
+        Returns:
+            list: 与 items 顺序一致的结果列表
+        """
+        items = list(items)
+        if not items or self._closed:
+            return [fn(item) for item in items]
+        if workers <= 1 or len(items) <= 1:
+            return [fn(item) for item in items]
+        with self._block_pool_lock:
+            if self._block_pool is None:
+                self._block_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=self._BLOCK_POOL_WORKERS,
+                    thread_name_prefix='tm-block')
+            pool = self._block_pool
+        try:
+            return list(pool.map(fn, items))
+        except RuntimeError:
+            # 与 close() 并发触发了池关闭：退化为当前线程串行，不让用户丢结果
+            return [fn(item) for item in items]
+
+    def close(self):
+        """释放常驻逐块池与所有线程的连接池（退出清理时调用，可重复调用）"""
+        if self._closed:
+            return
+        self._closed = True
+        with self._block_pool_lock:
+            pool, self._block_pool = self._block_pool, None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        self._close_all_sessions()
 
     # ---- 缓存 ----
 

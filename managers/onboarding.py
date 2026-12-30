@@ -23,11 +23,32 @@ from PyQt5.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton,
 logger = logging.getLogger('screenshot-translation')
 
 _DIALOG_QSS = """
-QDialog#onboardingDialog { background-color: #ffffff; }
+QDialog#onboardingDialog {
+    background-color: #ffffff;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+}
+QDialog#onboardingDialog QLabel {
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+}
 QLabel#onboardingTitle { font-size: 18px; font-weight: 600; color: #1f2328; }
 QLabel#onboardingStep { color: #6b7280; font-size: 12px; }
 QLabel#onboardingBody { color: #24292f; font-size: 13px; line-height: 1.6; }
-QPushButton { padding: 6px 16px; border-radius: 6px; }
+QPushButton {
+    padding: 6px 16px;
+    border-radius: 6px;
+    border: 1px solid #d0d7de;
+    background-color: #f6f8fa;
+    color: #1f2328;
+}
+QPushButton:hover { background-color: #eef2f6; border-color: #9aa4b2; }
+QPushButton#primary {
+    background-color: #2563eb;
+    border-color: #2563eb;
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton#primary:hover { background-color: #1d4ed8; border-color: #1d4ed8; }
+QPushButton#primary:pressed { background-color: #1e40af; }
 """
 
 

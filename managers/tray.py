@@ -35,6 +35,9 @@ class SystemTrayManager:
         self.screenshot_manager = screenshot_manager
         self.tray_icon = None
         self.is_running = False
+        self._notify_timer = None
+        self._notify_seq = 0
+        self._notify_lock = threading.Lock()
 
     def initialize(self):
         """
@@ -343,18 +346,29 @@ class SystemTrayManager:
             if self.tray_icon:
                 # pystray 在 Windows 上支持 notify 接口
                 self.tray_icon.notify(message, title)
-                # 部分平台通知常驻，几秒后移除
-                timer = threading.Timer(5.0, self._remove_notification)
-                timer.daemon = True
-                timer.start()
+                # 部分平台通知常驻，几秒后移除；发新通知时撤掉旧定时器并带序号校验，
+                # 避免上一条通知的 5s 定时器提前撤掉刚发出来的新通知
+                with self._notify_lock:
+                    self._notify_seq += 1
+                    seq = self._notify_seq
+                    if self._notify_timer is not None:
+                        self._notify_timer.cancel()
+                    timer = threading.Timer(
+                        5.0, self._remove_notification, args=(seq,))
+                    timer.daemon = True
+                    self._notify_timer = timer
+                    timer.start()
                 logger.info(f"托盘通知: {title} - {message}")
             else:
                 logger.warning("托盘图标未就绪，通知未显示")
         except Exception as e:
             logger.warning(f"显示通知失败: {e}")
 
-    def _remove_notification(self):
-        """移除托盘通知（平台不支持时静默忽略）"""
+    def _remove_notification(self, seq=None):
+        """移除托盘通知（平台不支持时静默忽略；带序号时只撤最新一条）"""
+        with self._notify_lock:
+            if seq is not None and seq != self._notify_seq:
+                return
         try:
             if self.tray_icon:
                 self.tray_icon.remove_notification()

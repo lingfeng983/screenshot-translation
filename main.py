@@ -5,9 +5,11 @@
 负责初始化各管理器、配置日志与运行Qt事件循环
 """
 
+import copy
 import logging
 import os
 import sys
+import tempfile
 import threading
 
 # ONNX Runtime 必须先于 PyQt5 导入：在本机组合（Python 3.14 + PyQt5 5.15.10 +
@@ -27,7 +29,7 @@ from PyQt5.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QLineEdit, QPushButton,
     QComboBox, QCheckBox, QGroupBox, QFormLayout, QMessageBox,
     QHBoxLayout, QLabel, QScrollArea, QFrame, QWidget, QProgressDialog,
-    QTabWidget
+    QTabWidget, QSpinBox, QDoubleSpinBox
 )
 
 # 配置日志（全局唯一入口，其他模块只使用 logging.getLogger）
@@ -1578,7 +1580,7 @@ class ConfigWindow(QDialog):
 
         # 一键换键：冲突时用户往往不知道该换什么，也懒得逐个试。
         # 由程序探测候选组合里第一个没被占用的，填进输入框，保存后生效。
-        self.hotkey_autofix_button = QPushButton("一键换成可用组合")
+        self.hotkey_autofix_button = QPushButton("一键换成可用组合（保存后生效）")
         self.hotkey_autofix_button.setToolTip(
             "为被其它程序占用的快捷键自动挑一个没被占用的组合（填入后需点保存）")
         self.hotkey_autofix_button.clicked.connect(self._on_autofix_hotkeys)
@@ -1628,19 +1630,27 @@ class ConfigWindow(QDialog):
         outer_layout.addLayout(button_layout)
         self.setLayout(outer_layout)
 
-        # 下拉框不跟随鼠标滚轮：滚轮只滚页面，改选项必须点击或键盘，
-        # 避免滚动浏览设置时误改当前选中项（弹出列表自身的滚动不受影响）
+        # 下拉框与数值框不跟随鼠标滚轮：滚轮只滚页面，改值必须点击或键盘，
+        # 避免滚动浏览设置时误改配置（弹出列表自身的滚动不受影响）
         for page_content in page_contents:
             for combo in page_content.findChildren(QComboBox):
                 combo.installEventFilter(self)
+            for spin in (page_content.findChildren(QSpinBox)
+                         + page_content.findChildren(QDoubleSpinBox)):
+                spin.installEventFilter(self)
+                spin.setToolTip(
+                    '可直接输入数值（单击或双击后输入数字），'
+                    '或用键盘 ↑ / ↓ 方向键增减微调；滚轮只滚动页面，不会误改数值')
+                spin.setStatusTip('输入数值后按回车确认，或用 ↑ / ↓ 方向键微调')
 
         self._refresh_hotkey_status()
         self._refresh_telemetry_summary()
         logger.info("配置窗口UI初始化成功")
 
     def eventFilter(self, obj, event):
-        """下拉框不吃滚轮：转交给所在标签页的滚动区，选项只靠点击/键盘改"""
-        if event.type() == QEvent.Wheel and isinstance(obj, QComboBox):
+        """下拉框/数值框不吃滚轮：转交给所在标签页的滚动区，值只靠点击/键盘改"""
+        if event.type() == QEvent.Wheel and isinstance(
+                obj, (QComboBox, QSpinBox, QDoubleSpinBox)):
             scroll = self._owning_scroll_area(obj)
             if scroll is not None:
                 # 与事件冒泡等效：页面照常滚动，下拉值不变
@@ -1673,15 +1683,18 @@ class ConfigWindow(QDialog):
             ('window_hotkey_status_label', 'window_hotkey_manager'),
             ('repeat_hotkey_status_label', 'repeat_hotkey_manager'),
         )
-        warnings = 0
+        conflicts = 0
+        unavailable = 0
         for label_attr, manager_attr in pairs:
             manager = getattr(self.main_app, manager_attr, None)
             self._refresh_single_hotkey_status(
                 getattr(self, label_attr, None), manager)
-            # 管理器缺失同样是异常：不能对着空状态说"全部可用"
-            if manager is None or self._hotkey_is_conflicting(manager):
-                warnings += 1
-        self._refresh_hotkey_summary(warnings)
+            # 区分「被占用」与「注册服务不可用」，不能对管理器缺失硬说被占用
+            if manager is None:
+                unavailable += 1
+            elif self._hotkey_is_conflicting(manager):
+                conflicts += 1
+        self._refresh_hotkey_summary(conflicts, unavailable)
 
     @staticmethod
     def _hotkey_is_conflicting(manager):
@@ -1691,16 +1704,24 @@ class ConfigWindow(QDialog):
         backend = getattr(manager, 'native_backend', None)
         return bool(getattr(backend, 'conflict', False))
 
-    def _refresh_hotkey_summary(self, warnings):
-        """把六条状态收敛成一句结论，并决定是否展示「一键换成可用组合」"""
+    def _refresh_hotkey_summary(self, warnings, unavailable=0):
+        """把六条状态收敛成一句结论；只有真实占用冲突才开放「一键换组合」"""
         label = getattr(self, 'hotkey_summary_label', None)
         button = getattr(self, 'hotkey_autofix_button', None)
         if label is None:
             return
         if warnings:
-            label.setText(
+            text = (
                 f"有 {warnings} 条快捷键被其它程序占用，只能用兼容方式注册"
-                "（提权窗口、锁屏切换后可能失灵）。建议点下面的按钮一键换组合。")
+                "（提权窗口、锁屏切换后可能失灵）。建议点下面的按钮一键换组合（保存后生效）。")
+            if unavailable:
+                text += f"另有 {unavailable} 条快捷键注册服务不可用，请重启软件。"
+            label.setText(text)
+            label.setObjectName("hotkeyWarning")
+        elif unavailable:
+            label.setText(
+                f"有 {unavailable} 条快捷键的后台注册服务不可用（非热键冲突），"
+                "请重启软件恢复；若仍失败请导出诊断日志反馈。")
             label.setObjectName("hotkeyWarning")
         else:
             label.setText("全部快捷键已由系统注册，随时可用。")
@@ -1911,9 +1932,10 @@ class ConfigWindow(QDialog):
             logger.error(f"读取字段 {field_name} 失败: {e}")
             return ""
 
-    def _save_field_value(self, field_name, value):
-        """保存动态字段到配置"""
-        if not self.config_manager:
+    def _save_field_value(self, field_name, value, config_manager=None):
+        """保存动态字段到指定配置管理器（默认写入实时配置）"""
+        cm = config_manager if config_manager is not None else self.config_manager
+        if cm is None:
             return
         env_value = self._env_secret_values.get(field_name)
         if env_value is not None and value == env_value:
@@ -1921,23 +1943,46 @@ class ConfigWindow(QDialog):
             # 写进随包分发/可被读到的文件
             return
         setters = {
-            'libretranslate_url': self.config_manager.set_libretranslate_url,
-            'bing_api_key': self.config_manager.set_bing_api_key,
-            'baidu_app_id': lambda v: self.config_manager.set_baidu_api_info(
-                v, self.config_manager.get_baidu_api_info()[1]),
-            'baidu_api_key': lambda v: self.config_manager.set_baidu_api_info(
-                self.config_manager.get_baidu_api_info()[0], v),
-            'youdao_app_id': lambda v: self.config_manager.set_youdao_api_info(
-                v, self.config_manager.get_youdao_api_info()[1]),
-            'youdao_api_key': lambda v: self.config_manager.set_youdao_api_info(
-                self.config_manager.get_youdao_api_info()[0], v),
+            'libretranslate_url': cm.set_libretranslate_url,
+            'bing_api_key': cm.set_bing_api_key,
+            'baidu_app_id': lambda v: cm.set_baidu_api_info(
+                v, cm.get_baidu_api_info()[1]),
+            'baidu_api_key': lambda v: cm.set_baidu_api_info(
+                cm.get_baidu_api_info()[0], v),
+            'youdao_app_id': lambda v: cm.set_youdao_api_info(
+                v, cm.get_youdao_api_info()[1]),
+            'youdao_api_key': lambda v: cm.set_youdao_api_info(
+                cm.get_youdao_api_info()[0], v),
         }
         setter = setters.get(field_name)
         if setter is not None:
             setter(value)
         else:
             # 扩展provider的新字段：走通用通道写 [Translation] 段
-            self.config_manager.set_translation_option(field_name, value)
+            cm.set_translation_option(field_name, value)
+
+    def _build_test_config_snapshot(self):
+        """
+        为「测试翻译」构造一份完全隔离的内存配置快照
+
+        不把未保存的表单值写进实时 ConfigManager：batch(persist=False) 虽然
+        不落盘，但改动会留在内存里，后续任意一次无关的 setter（如记录已通知
+        的版本号）都会把整份内存配置序列化写进 config.ini。独立快照既不碰
+        实时配置，也不产生任何配置文件读写。
+        """
+        from config import ConfigManager
+        base = self.config_manager
+        snapshot = ConfigManager(config_file=os.path.join(
+            tempfile.gettempdir(), f'st-snapshot-{os.getpid()}-{id(self)}.ini'))
+        snapshot.config = copy.deepcopy(base.config)
+        snapshot._pending_changes = False
+        snapshot._batch_depth = 0
+        snapshot._batch_persist = []
+        with snapshot.batch(persist=False):
+            for field_name, edit in self._api_field_edits.items():
+                self._save_field_value(
+                    field_name, edit.text().strip(), config_manager=snapshot)
+        return snapshot
 
     def _on_test_translation(self):
         """
@@ -1955,16 +2000,17 @@ class ConfigWindow(QDialog):
                 self.test_result_label.setText("❌ 未知API类型")
                 return
 
-            # 表单值先写入内存配置，线程里构造的 provider 才能读到最新值；
-            # 用户没点保存，不该因此改他的 config.ini
-            self._save_form_fields(persist=False)
+            # 用隔离的配置快照承载未保存表单值：既不写 config.ini，也不污染
+            # 实时 ConfigManager（避免后续无关 setter 把测试值连带落盘）
+            snapshot_cm = self._build_test_config_snapshot()
             target_lang = self.target_lang_combo.currentData() or 'zh'
 
             self.test_button.setEnabled(False)
             self.test_result_label.setText("测试中…")
             self._start_test_watchdog()
             if thread_pool_manager.submit(
-                    self._run_test_translation, api_type, target_lang) is None:
+                    self._run_test_translation, api_type, target_lang,
+                    snapshot_cm) is None:
                 # 线程池已关闭或拒收：没有任何线程会回填结果，按钮必须当场复原
                 self._finish_test_translation("❌ 后台任务无法启动，请稍后重试")
         except Exception as e:
@@ -1985,14 +2031,20 @@ class ConfigWindow(QDialog):
         self.test_button.setEnabled(True)
         self.test_result_label.setText("❌ 测试超时，请重试")
 
-    def _run_test_translation(self, api_type, target_lang):
+    def _run_test_translation(self, api_type, target_lang, snapshot_cm=None):
         """在池线程真实调用一次翻译，结果回主线程展示"""
+        session = None
         try:
+            import requests
             from managers.providers import provider_registry
             provider_cls = provider_registry.get(api_type)
+            # 测试请求独占一份短生命周期 Session，用完即关，不与正在跑的
+            # 正式翻译请求共享连接状态
+            session = requests.Session()
             provider = provider_cls(
-                config_manager=self.config_manager,
-                session=self.main_app.translation_manager.session,
+                config_manager=(snapshot_cm if snapshot_cm is not None
+                                else self._build_test_config_snapshot()),
+                session=session,
             )
             result = provider.translate(
                 "Hello, world!", source='auto', target=target_lang)
@@ -2003,6 +2055,12 @@ class ConfigWindow(QDialog):
         except Exception as e:
             logger.error(f"测试翻译失败: {e}")
             text = f"❌ {str(e)[:60]}"
+        finally:
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
         try:
             qt_dispatcher.dispatch_to_main_thread(
                 self._finish_test_translation, text)

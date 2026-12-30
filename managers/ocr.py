@@ -353,9 +353,8 @@ class OCRManager(ProviderChainManager):
             return self._get_provider(provider_cls)
 
         def call(provider, deadline=None):
-            # 时限要下放到 provider 才能夹住单次 HTTP 超时：只在管理器层
-            # 判断 deadline，云端请求仍会按自己的 30 秒超时去等
-            provider.deadline = deadline
+            # 时限由 _run_provider 统一收口；不要写共享 provider 实例的
+            # provider.deadline 属性——实例跨请求复用，并发调用会互相覆盖
             try:
                 return provider.recognize_blocks(image)
             except Exception as e:
@@ -393,9 +392,8 @@ class OCRManager(ProviderChainManager):
             return self._get_provider(provider_cls)
 
         def call(provider, deadline=None):
-            # 同 _recognize_blocks_via：把整链时限传进 provider，
-            # 让它的请求超时按剩余预算夹取
-            provider.deadline = deadline
+            # 同 _recognize_blocks_via：时限由 _run_provider 按本次请求收口，
+            # 不污染共享 provider 实例上的可变属性
             try:
                 return provider.recognize(image)
             except Exception as e:

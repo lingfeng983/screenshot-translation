@@ -19,6 +19,7 @@ logger = logging.getLogger('screenshot-translation')
 _GWL_EXSTYLE = -20
 _WS_EX_TOOLWINDOW = 0x00000080
 _DWMWA_CLOAKED = 14
+_DWMWA_EXTENDED_FRAME_BOUNDS = 9
 
 # 全屏宿主窗口（如 MaxTo 的 WorkerW/宿主层）不算有效吸附目标
 _SCREEN_COVERAGE_LIMIT = 0.96
@@ -63,10 +64,34 @@ def get_visible_window_rects(exclude_hwnd=0, screen_size=None):
         user32.GetWindowRect.restype = wintypes.BOOL
         rects = []
 
-        # 屏幕面积（用于全屏宿主过滤）
-        sw, sh = screen_size or (
-            user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
+        # 虚拟桌面总面积（用于全屏宿主过滤）：只用主屏面积会把大尺寸副屏上
+        # 正常最大化的窗口误判成「覆盖全屏的宿主层」而过滤掉
+        vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+        if screen_size:
+            sw, sh = screen_size
+        elif vw > 0 and vh > 0:
+            sw, sh = vw, vh
+        else:
+            sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
         screen_area = max(sw * sh, 1)
+
+        def _window_rect(hwnd):
+            """优先取 DWM 可见边框（不含不可见阴影留白），失败回退 GetWindowRect"""
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return None
+            try:
+                ext = wintypes.RECT()
+                hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                    wintypes.HWND(hwnd),
+                    wintypes.DWORD(_DWMWA_EXTENDED_FRAME_BOUNDS),
+                    ctypes.byref(ext), ctypes.sizeof(ext))
+                if hr == 0 and ext.right - ext.left >= 20 \
+                        and ext.bottom - ext.top >= 20:
+                    return ext
+            except Exception:
+                pass
+            return rect
 
         # 回调：对每个顶层窗口收集矩形
         _CB = ctypes.WINFUNCTYPE(
@@ -104,10 +129,8 @@ def get_visible_window_rects(exclude_hwnd=0, screen_size=None):
                 except Exception:
                     pass  # dwmapi 不可用时跳过该检查
 
-                rect = wintypes.RECT()
-                # GetBorderRect 拿含阴影的边界，改用 DWM 精确边界，失败回退
-                # 一般场景直接 GetWindowRect 足够
-                if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                rect = _window_rect(hwnd)
+                if rect is None:
                     return True
 
                 left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
@@ -138,10 +161,10 @@ def get_visible_window_rects(exclude_hwnd=0, screen_size=None):
             try:
                 ex = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
                 if (ex & _WS_EX_TOOLWINDOW) and user32.IsWindowVisible(hwnd):
-                    r = wintypes.RECT()
-                    if user32.GetWindowRect(hwnd, ctypes.byref(r)):
-                        if r.right - r.left >= 100 and r.bottom - r.top >= 100:
-                            host_hwnds.append(hwnd)
+                    r = _window_rect(hwnd)
+                    if r is not None and r.right - r.left >= 100 \
+                            and r.bottom - r.top >= 100:
+                        host_hwnds.append(hwnd)
             except Exception:
                 pass
             return True
@@ -157,8 +180,8 @@ def get_visible_window_rects(exclude_hwnd=0, screen_size=None):
                 def _on_child(hwnd, _lp, _host=host):
                     if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
                         return True
-                    r = wintypes.RECT()
-                    if user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                    r = _window_rect(hwnd)
+                    if r is not None:
                         l, t, rr, b = r.left, r.top, r.right, r.bottom
                         if rr - l >= 40 and b - t >= 40:
                             cov = ((rr - l) * (b - t)) / screen_area
@@ -214,10 +237,13 @@ def get_foreground_window_rect():
             return None
         try:
             ext = wintypes.RECT()
-            ctypes.windll.dwmapi.DwmGetWindowAttribute(
-                wintypes.HWND(hwnd), wintypes.DWORD(9),  # DWMWA_EXTENDED_FRAME_BOUNDS
+            hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                wintypes.HWND(hwnd), wintypes.DWORD(_DWMWA_EXTENDED_FRAME_BOUNDS),
                 ctypes.byref(ext), ctypes.sizeof(ext))
-            rect = ext
+            # HRESULT 非 0 时 ext 仍是全 0，直接赋给 rect 会把有效窗口吞成 None
+            if hr == 0 and ext.right - ext.left >= 20 \
+                    and ext.bottom - ext.top >= 20:
+                rect = ext
         except Exception:
             pass
         left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
