@@ -2,7 +2,7 @@
 
 所有显著改动记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [Unreleased]
+## [v1.17.0] — 2026-12-30
 
 ### 修复
 - **设置页「测试翻译」隔离**：改用独立内存配置快照 + 独占短生命周期 `requests.Session`
